@@ -4,38 +4,335 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+  # Ubuntu 24.04 (noble) 自带 DPDK 23.11；Hyperscan（x86）/ Vectorscan（ARM）在各 job 里按架构安装
+  APT_BASE: cmake ninja-build pkg-config libdpdk-dev libpcap-dev libnuma-dev python3 curl
+
 jobs:
+  # ---------------------------------------------------------------- 编译 + 单元测试
   build-test:
+    name: build-test (${{ matrix.arch }}, ${{ matrix.cc }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        arch: [x86, arm]
         cc: [gcc, clang]
+        include:
+          - arch: x86
+            os: ubuntu-24.04
+          - arch: arm
+            os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CC: ${{ matrix.cc }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build and test
-        env:
-          CC: ${{ matrix.cc }}
-        run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j
-          ctest --test-dir build --output-on-failure
 
-  sanitize-fuzz:
-    runs-on: ubuntu-latest
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          if [ "$(dpkg --print-architecture)" = amd64 ]; then hs=libhyperscan-dev; else hs=libvectorscan-dev; fi
+          sudo apt-get update -q
+          avail() { c=$(apt-cache policy "$1" | sed -n 's/^ *Candidate: *//p'); [ -n "$c" ] && [ "$c" != "(none)" ]; }
+          for p in libdpdk-dev dpdk-dev "$hs"; do echo "== apt-cache policy $p"; apt-cache policy "$p"; done
+          pkgs="$APT_BASE"
+          if avail "$hs"; then
+            pkgs="$pkgs $hs"
+          else
+            echo "::notice title=keyword engine::$hs 在 $(dpkg --print-architecture) 上不可用，构建回退到内置关键字引擎"
+          fi
+          if [ "$CC" = clang ]; then pkgs="$pkgs clang"; fi
+          sudo apt-get install -y -q --no-install-recommends $pkgs
+
+      - name: Show toolchain
+        run: |
+          "$CC" --version | sed -n 1p
+          cmake --version | sed -n 1p
+          echo "libdpdk $(pkg-config --modversion libdpdk)"
+          echo "libhs $(pkg-config --modversion libhs 2>/dev/null || echo 'not found (builtin keyword engine)')"
+          echo "cpus $(nproc)"; free -h | sed -n 1,2p
+          # DPDK 单元测试用无大页模式，运行时目录放在 /dev/shm（见 tests/test_env.h）
+          df -h /dev/shm && test -w /dev/shm
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          # 找不到 DPDK 时 CMake 只编译不依赖 DPDK 的部分，CI 里要报错而不是悄悄少测
+          grep -q '^DPDK_FOUND:INTERNAL=1' build/CMakeCache.txt \
+            || { pkg-config --print-errors --cflags libdpdk; echo "::error::CMake did not find libdpdk"; exit 1; }
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure --timeout 600
+
+      - name: Check example configuration
+        run: |
+          if [ ! -x build/dfwd ]; then echo "dfwd not built, skipped"; exit 0; fi
+          # 示例配置用 token_env 引用环境变量，这里给不同的占位值（不是密钥）
+          DFWD_ADMIN_TOKEN=ci-admin-0000 DFWD_TOKEN_USER0=ci-user0-0000 DFWD_TOKEN_USER1=ci-user1-0000 \
+          DFWD_TOKEN_USER2=ci-user2-0000 DFWD_TOKEN_USER3=ci-user3-0000 \
+            ./build/dfwd -c conf/dfwd.example.json --check
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-log-${{ matrix.arch }}-${{ matrix.cc }}
+          path: build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- ASan + UBSan
+  sanitize:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: clang
+      # EAL 初始化有已知的“泄漏”（进程级全局分配），关掉泄漏检测；其他检查保持默认（出错即退出）
+      ASAN_OPTIONS: detect_leaks=0
+      UBSAN_OPTIONS: print_stacktrace=1
     steps:
       - uses: actions/checkout@v4
-      - name: ASan/UBSan unit tests
-        env:
-          CC: clang
+
+      - name: Install dependencies
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DDF_SANITIZE=ON -DDF_FUZZ=ON
-          cmake --build build -j
-          ctest --test-dir build --output-on-failure
-      - name: Fuzz parser for 120 seconds
-        run: ./build/fuzz_parse -max_total_time=120 -max_len=2048
+          set -euo pipefail
+          sudo apt-get update -q
+          avail() { c=$(apt-cache policy "$1" | sed -n 's/^ *Candidate: *//p'); [ -n "$c" ] && [ "$c" != "(none)" ]; }
+          apt-cache policy libhyperscan-dev
+          pkgs="$APT_BASE clang"
+          if avail libhyperscan-dev; then pkgs="$pkgs libhyperscan-dev"; fi
+          sudo apt-get install -y -q --no-install-recommends $pkgs
+          clang --version | sed -n 1p
+          df -h /dev/shm && test -w /dev/shm
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDF_SANITIZE=ON
+          grep -q '^DPDK_FOUND:INTERNAL=1' build/CMakeCache.txt \
+            || { pkg-config --print-errors --cflags libdpdk; echo "::error::CMake did not find libdpdk"; exit 1; }
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Unit tests under ASan/UBSan
+        run: ctest --test-dir build --output-on-failure --timeout 1200
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-log-sanitize
+          path: build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- libFuzzer
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: clang
+      UBSAN_OPTIONS: print_stacktrace=1
+      FUZZ_SECONDS: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          # fuzz 目标只链接不依赖 DPDK 的核心库，不装 DPDK
+          sudo apt-get install -y -q --no-install-recommends cmake ninja-build pkg-config clang python3
+          clang --version | sed -n 1p
+
+      - name: Configure and build fuzz targets
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DDF_FUZZ=ON -DDF_SANITIZE=ON
+          targets=""
+          for f in fuzz_parse fuzz_proto fuzz_json fuzz_http; do
+            if [ -f "tests/$f.c" ]; then targets="$targets $f"; else echo "tests/$f.c not present, skipped"; fi
+          done
+          if [ -z "$targets" ]; then echo "no fuzz targets"; exit 1; fi
+          echo "FUZZ_TARGETS=$targets" >> "$GITHUB_ENV"
+          cmake --build build --target $targets
+
+      - name: Seed corpus
+        run: python3 tests/e2e/gen_pcap.py --seed-dir build/fuzz-seeds
+
+      - name: Run fuzzers
+        run: |
+          set +e
+          mkdir -p build/fuzz-crashes
+          status=0
+          for f in $FUZZ_TARGETS; do
+            mkdir -p "build/fuzz-corpus/$f" "build/fuzz-seeds/$f"
+            echo "::group::$f (${FUZZ_SECONDS}s)"
+            # 第一个目录是工作语料（新样本写这里），第二个是只读种子
+            if "./build/$f" -max_total_time="$FUZZ_SECONDS" -max_len=4096 -timeout=25 -rss_limit_mb=2048 \
+                 -print_final_stats=1 -artifact_prefix="build/fuzz-crashes/$f-" \
+                 "build/fuzz-corpus/$f" "build/fuzz-seeds/$f"; then
+              echo "::endgroup::"
+              echo "$f: no crash"
+            else
+              echo "::endgroup::"
+              echo "::error title=fuzz $f::libFuzzer reported a crash, timeout or leak; see the fuzz-crashes artifact"
+              status=1
+            fi
+          done
+          ls -l build/fuzz-crashes
+          exit $status
+
+      - name: Upload crash inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: build/fuzz-crashes/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- 端到端（DPDK pcap 虚拟网卡）
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          avail() { c=$(apt-cache policy "$1" | sed -n 's/^ *Candidate: *//p'); [ -n "$c" ] && [ "$c" != "(none)" ]; }
+          for p in libhyperscan-dev librte-net-pcap24; do echo "== apt-cache policy $p"; apt-cache policy "$p"; done
+          pkgs="$APT_BASE"
+          # pcap PMD 一般随 libdpdk-dev 装上；单独列出，确保 net_pcap 虚拟设备可用
+          for p in libhyperscan-dev librte-net-pcap24; do
+            if avail "$p"; then pkgs="$pkgs $p"; fi
+          done
+          sudo apt-get install -y -q --no-install-recommends $pkgs
+          ls /usr/lib/*/dpdk/pmds-*/ 2>/dev/null | grep -i pcap \
+            || echo "::warning title=e2e::librte_net_pcap not found in the DPDK PMD directory"
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          grep -q '^DPDK_FOUND:INTERNAL=1' build/CMakeCache.txt \
+            || { pkg-config --print-errors --cflags libdpdk; echo "::error::CMake did not find libdpdk"; exit 1; }
+          cmake --build build
+
+      - name: Self-test of the e2e checker
+        run: bash tests/e2e/run_e2e.sh --selftest -w build/e2e-selftest
+
+      - name: End-to-end test
+        run: |
+          rc=0
+          bash tests/e2e/run_e2e.sh -b build -w build/e2e || rc=$?
+          if [ "$rc" -eq 77 ]; then
+            echo "::notice title=e2e::skipped: build/dfwd was not built"
+            echo "### e2e: skipped (dfwd not built)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -f build/e2e/check.txt ]; then
+            { echo '### e2e'; echo '```'; cat build/e2e/check.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Upload e2e work directory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e
+          path: |
+            build/e2e/
+            !build/e2e/run/
+            !build/e2e/.hdr-*
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- 性能冒烟（只记录数据）
+  bench-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # 只记录数据，不设阈值；dfbench 本身出错也不阻塞合并
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          avail() { c=$(apt-cache policy "$1" | sed -n 's/^ *Candidate: *//p'); [ -n "$c" ] && [ "$c" != "(none)" ]; }
+          apt-cache policy libhyperscan-dev
+          pkgs="$APT_BASE"
+          if avail libhyperscan-dev; then pkgs="$pkgs libhyperscan-dev"; fi
+          sudo apt-get install -y -q --no-install-recommends $pkgs
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          grep -E '^(DPDK|HS)_FOUND:INTERNAL' build/CMakeCache.txt
+          cmake --build build
+
+      - name: Run dfbench
+        run: |
+          set +e
+          out=build/bench
+          mkdir -p "$out"
+          if [ ! -x build/dfbench ]; then
+            echo "::notice title=bench::skipped: build/dfbench was not built"
+            echo "### bench-smoke: skipped (dfbench not built)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          { lscpu | grep -E 'Model name|^CPU\(s\)|Thread|NUMA node\(s\)' || true
+            echo "libdpdk $(pkg-config --modversion libdpdk)"
+            echo "libhs $(pkg-config --modversion libhs 2>/dev/null || echo 'not found')"; } > "$out/machine.txt"
+          ./build/dfbench --help > "$out/help.txt" 2>&1
+          # 小规模：规则按需求容量的 1%，10 万条流，每个测量窗口 3 秒（默认 3 个窗口取中位数）
+          opts="--scale 0.01 --flows 100000 --seconds 3"
+          grep -q -- '--json' "$out/help.txt" && json=1 || json=0
+          if grep -q -- '--engine' "$out/help.txt"; then
+            engines="builtin"
+            grep -q '^HS_FOUND:INTERNAL=1' build/CMakeCache.txt && engines="hyperscan builtin"
+          else
+            engines="default"
+            echo "::notice title=bench::dfbench has no --engine option, running once"
+          fi
+          status=0
+          for e in $engines; do
+            args="$opts"
+            [ "$e" != default ] && args="$args --engine $e"
+            echo "== dfbench $args" > "$out/bench-$e.txt"
+            if [ "$json" = 1 ]; then
+              ./build/dfbench $args --json > "$out/bench-$e.json" 2>> "$out/bench-$e.txt" || status=1
+            else
+              ./build/dfbench $args >> "$out/bench-$e.txt" 2>&1 || status=1
+            fi
+            cat "$out/bench-$e.txt"
+          done
+          { echo '### bench-smoke（只记录，不设阈值）'; echo '```'; cat "$out/machine.txt"
+            for e in $engines; do cat "$out/bench-$e.txt"; done; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+      - name: Upload bench output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-smoke
+          path: build/bench/
+          if-no-files-found: ignore

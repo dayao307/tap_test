@@ -1,0 +1,63 @@
+{
+  "eal": ["-l", "0-1", "--no-huge", "-m", "1024", "--no-pci", "--no-shconf", "--no-telemetry",
+          "--file-prefix", "dfwd-e2e",
+          "--vdev", "net_pcap0,rx_pcap=in.pcap",
+          "--vdev", "net_pcap1,tx_pcap=out1.pcap",
+          "--vdev", "net_pcap2,tx_pcap=out2.pcap"],
+  "device_id": 7,
+  "slot_id": 3,
+  "match_layer": "inner",
+  "rx_mode": "direct",
+  "dispatch_hash": "5tuple",
+  "vxlan_ports": [4789],
+  "ports": [
+    {"name": "in0",  "dev": "net_pcap0", "rx": true,  "tx": false, "mtu": 1500},
+    {"name": "out1", "dev": "net_pcap1", "rx": false, "tx": true,  "mtu": 1500},
+    {"name": "out2", "dev": "net_pcap2", "rx": false, "tx": true,  "mtu": 1500}
+  ],
+  "port_groups": [],
+  "workers": "1",
+  "dispatchers": "",
+  "rx_desc": 512,
+  "tx_desc": 512,
+  "burst": 32,
+  "mbufs_per_socket": 8191,
+  "mbuf_data_room": 2176,
+  "ring_size": 1024,
+  "flow": {
+    "capacity": 65536,
+    "tcp_timeout": 300,
+    "tcp_close_timeout": 10,
+    "udp_timeout": 60,
+    "on_full": "bypass",
+    "reasm_bufs": 64
+  },
+  "info_max_pkts": 4,
+  "dynamic_timeout": 300,
+  "session_dmac_oui": "02:00:5e",
+  "stats_all_hits": true,
+  "keyword_engine": "auto",
+  "acl_max_size_mb": 0,
+  "limits": {
+    "exact4": 1024, "exact6": 1024, "mask": 1024, "keyword": 256,
+    "host": 256, "url": 256, "sni": 256, "combo": 64
+  },
+  "netflow": {
+    "enabled": false,
+    "version": 9,
+    "collectors": ["127.0.0.1:2055"],
+    "active_timeout": 60,
+    "source_id": 1,
+    "template_interval": 60
+  },
+  "mgmt": {
+    "listen": "127.0.0.1:18081",
+    "admin_token_env": "DFWD_E2E_ADMIN_TOKEN",
+    "data_dir": "data",
+    "max_body_mb": 16
+  },
+  "users": [
+    {"name": "user0", "token_env": "DFWD_E2E_TOKEN_USER0"},
+    {"name": "user1", "token_env": "DFWD_E2E_TOKEN_USER1"}
+  ]
+}
