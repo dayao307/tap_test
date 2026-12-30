@@ -75,6 +75,8 @@ struct df_config {
     uint8_t  flow_evict;            /* "on_full": "bypass" | "evict" */
     uint8_t  info_max_pkts;
     uint32_t dyn_timeout;
+    uint32_t kw_max_pkts;           /* "keyword_max_pkts"：每条流只扫描前 N 个报文，0 不限 */
+    uint32_t kw_max_bytes;          /* "keyword_max_bytes"：每个报文最多扫描 N 字节，0 不限 */
     uint8_t  sess_oui[3];
     uint8_t  stats_all_hits;
     uint32_t reasm_bufs;            /* 每个 worker */

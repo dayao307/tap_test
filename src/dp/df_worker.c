@@ -501,6 +501,8 @@ static void kw_scan(struct df_worker *w, const struct df_rt *rt, struct pctx *p,
         }
         if (start >= end || end > p->len)
             continue;
+        if (w->sh->kw_max_bytes && end - start > w->sh->kw_max_bytes)
+            end = start + w->sh->kw_max_bytes;
         df_kw_scan(rt->kw, w->id, b, p->d + start, end - start, kw_hit, &kc);
     }
 }
@@ -1132,9 +1134,9 @@ void df_worker_process(struct df_worker *w, struct rte_mbuf **pkts, uint16_t n, 
             }
         }
         if (rt->kw && (rt->kw_users || rt->combo_users)) {
-            int skip = 0;
+            int skip = f && sh->kw_max_pkts && f->pkts[0] + f->pkts[1] > sh->kw_max_pkts;
             /* 已有动态绑定的流不必再扫描（没有组合规则需要关键字原子时） */
-            if (f && !(rt->combo_users & rt->kw_users)) {
+            if (!skip && f && !(rt->combo_users & rt->kw_users)) {
                 skip = 1;
                 for (unsigned u = 0; u < sh->nusers && skip; u++)
                     if ((rt->kw_users & (1u << u)) && sh->u[u].enabled && !df_ridx_valid(f->dyn[u]))

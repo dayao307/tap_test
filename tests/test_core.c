@@ -203,6 +203,9 @@ static void kw_semantics(int engine)
         {.id = 12, .base = 0, .mode = DF_KM_ANY, .len = 5, .val = (const uint8_t *)"hello", .mask = ff},
         {.id = 13, .base = 0, .mode = DF_KM_ANY, .len = 2, .val = nib_v, .mask = nib_m},
         {.id = 14, .base = 1, .mode = DF_KM_ANY, .len = 1, .val = (const uint8_t *)"Q", .mask = ff},
+        /* 首字节为 0 的字面量（Hyperscan 字面量接口会把它当成空串） */
+        {.id = 15, .base = 0, .mode = DF_KM_WINDOW, .len = 3, .off_lo = 0, .off_hi = 40,
+         .val = (const uint8_t *)"\0ZZ", .mask = ff},
     };
     struct df_err e;
     struct df_kw_db *db = df_kw_build(pats, DF_ARRAY_SIZE(pats), 2, engine, &e);
@@ -238,6 +241,12 @@ static void kw_semantics(int engine)
         h.n = 0;
         df_kw_scan(db, 0, 0, d4, sizeof(d4) - 1, on_hit, &h);
         CHECK(!has(&h, 11));
+    }
+    {
+        const uint8_t d6[] = "ab\0ZZcd";        /* 起点 2，含 0 字节 */
+        h.n = 0;
+        df_kw_scan(db, 0, 0, d6, sizeof(d6) - 1, on_hit, &h);
+        CHECK(has(&h, 15));
     }
     {
         const uint8_t d5[] = "hellohello";      /* 同一模式只报告一次 */

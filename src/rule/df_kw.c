@@ -433,8 +433,11 @@ int df_kw_to_regex(const struct df_kw_pat *p, char *out, int outlen)
 }
 
 #ifdef DF_HAVE_HYPERSCAN
+/* 字面量接口用 strcmp 判断空串，首字节为 0 的字面量会被当成空串拒绝，这类模式走正则 */
 static int is_literal(const struct df_kw_pat *p)
 {
+    if (p->val[0] == 0)
+        return 0;
     for (unsigned i = 0; i < p->len; i++)
         if (p->mask[i] != 0xff)
             return 0;
@@ -457,8 +460,6 @@ static int hs_build_buf(struct df_kw_db *db, unsigned buf, struct df_err *e)
     const char **lexpr = NULL;
     size_t *llen = NULL;
     unsigned *flags = NULL, *ids = NULL, *lflags = NULL, *lids = NULL;
-    hs_expr_ext_t *ext = NULL;
-    const hs_expr_ext_t **extp = NULL;
     hs_compile_error_t *cerr = NULL;
     int rc = -1;
 
@@ -474,13 +475,11 @@ static int hs_build_buf(struct df_kw_db *db, unsigned buf, struct df_err *e)
     expr = calloc(nre + 1, sizeof(*expr));
     flags = calloc(nre + 1, sizeof(*flags));
     ids = calloc(nre + 1, sizeof(*ids));
-    ext = calloc(nre + 1, sizeof(*ext));
-    extp = calloc(nre + 1, sizeof(*extp));
     lexpr = calloc(nlit + 1, sizeof(*lexpr));
     llen = calloc(nlit + 1, sizeof(*llen));
     lflags = calloc(nlit + 1, sizeof(*lflags));
     lids = calloc(nlit + 1, sizeof(*lids));
-    if (!expr || !flags || !ids || !ext || !extp || !lexpr || !llen || !lflags || !lids) {
+    if (!expr || !flags || !ids || !lexpr || !llen || !lflags || !lids) {
         DF_ERRF(e, "out of memory");
         goto out;
     }
@@ -506,22 +505,17 @@ static int hs_build_buf(struct df_kw_db *db, unsigned buf, struct df_err *e)
             goto out;
         }
         df_kw_to_regex(p, expr[kr], need);
-        flags[kr] = HS_FLAG_DOTALL | HS_FLAG_SINGLEMATCH;
+        /*
+         * 偏移约束不用 Hyperscan 的 min/max_offset 扩展参数（编译慢，Ubuntu 的 Vectorscan 5.4.9
+         * 在 ARM 上编译某些带扩展参数的模式会崩溃），改在回调里按匹配结束位置检查。
+         * 有偏移约束时不能用 SINGLEMATCH（第一次出现在错误位置会吞掉后面正确位置的命中）。
+         */
+        flags[kr] = HS_FLAG_DOTALL | (p->mode == DF_KM_ANY ? HS_FLAG_SINGLEMATCH : 0);
         ids[kr] = i;   /* Hyperscan 里用模式下标，回调时再映射回 id/opaque */
-        if (p->mode == DF_KM_FIXED) {
-            ext[kr].flags = HS_EXT_FLAG_MIN_OFFSET | HS_EXT_FLAG_MAX_OFFSET;
-            ext[kr].min_offset = ext[kr].max_offset = (unsigned long long)p->off_lo + p->len;
-            extp[kr] = &ext[kr];
-        } else if (p->mode == DF_KM_WINDOW) {
-            ext[kr].flags = HS_EXT_FLAG_MIN_OFFSET | HS_EXT_FLAG_MAX_OFFSET;
-            ext[kr].min_offset = (unsigned long long)p->off_lo + p->len;
-            ext[kr].max_offset = (unsigned long long)p->off_hi + p->len;
-            extp[kr] = &ext[kr];
-        }
         kr++;
     }
-    if (nre && hs_compile_ext_multi((const char *const *)expr, flags, ids, extp, nre, HS_MODE_BLOCK,
-                                    NULL, &db->hs[buf], &cerr) != HS_SUCCESS) {
+    if (nre && hs_compile_multi((const char *const *)expr, flags, ids, nre, HS_MODE_BLOCK,
+                                NULL, &db->hs[buf], &cerr) != HS_SUCCESS) {
         hs_err(e, db, ids, cerr);
         goto out;
     }
@@ -538,8 +532,6 @@ out:
     free(expr);
     free(flags);
     free(ids);
-    free(ext);
-    free(extp);
     free(lexpr);
     free(llen);
     free(lflags);
@@ -554,17 +546,8 @@ struct hs_ctx {
     struct seen seen;
 };
 
-static int hs_on_match(unsigned id, unsigned long long from, unsigned long long to,
-                       unsigned fl, void *c)
-{
-    struct hs_ctx *hc = c;
-    const struct df_kw_pat *p = &hc->db->pats[id];
-    (void)from; (void)to; (void)fl;
-    return hc->fn(p->id, p->opaque, hc->ctx);
-}
-
-/* 字面量库的回调：检查偏移约束并去重 */
-static int hs_on_lit(unsigned id, unsigned long long from, unsigned long long to,
+/* 两个库共用的回调：模式都是定长的，起点 = 结束位置 - 长度；检查偏移约束并去重 */
+static int hs_on_hit(unsigned id, unsigned long long from, unsigned long long to,
                      unsigned fl, void *c)
 {
     struct hs_ctx *hc = c;
@@ -723,9 +706,9 @@ int df_kw_scan(const struct df_kw_db *db, unsigned thread, unsigned buf,
         hc.ctx = ctx;
         hc.seen.n = 0;
         if (db->lit[buf])
-            r = hs_scan(db->lit[buf], (const char *)data, len, 0, db->scratch[thread], hs_on_lit, &hc);
+            r = hs_scan(db->lit[buf], (const char *)data, len, 0, db->scratch[thread], hs_on_hit, &hc);
         if (r == HS_SUCCESS && db->hs[buf])
-            r = hs_scan(db->hs[buf], (const char *)data, len, 0, db->scratch[thread], hs_on_match, &hc);
+            r = hs_scan(db->hs[buf], (const char *)data, len, 0, db->scratch[thread], hs_on_hit, &hc);
         return r == HS_SUCCESS ? 0 : (r == HS_SCAN_TERMINATED ? 1 : -1);
     }
 #endif

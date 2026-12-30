@@ -561,6 +561,7 @@ static void gen_action(unsigned cls, unsigned u, uint32_t i, struct df_action *a
 
 /* ---------------- 数据面共享状态与规则库 ---------------- */
 
+static uint32_t G_kw_max_pkts, G_kw_max_bytes;   /* --kw-max-pkts / --kw-max-bytes */
 static struct df_shared SH;
 static struct df_store *ST;
 
@@ -579,6 +580,8 @@ static int setup_store(void)
     uint64_t k4 = 0, k6 = 0;
 
     memset(&SH, 0, sizeof(SH));
+    SH.kw_max_pkts = G_kw_max_pkts;
+    SH.kw_max_bytes = G_kw_max_bytes;
     SH.nports = 1;
     snprintf(SH.port_name[0], sizeof(SH.port_name[0]), "out0");
     SH.port_up[0] = 1;
@@ -2259,7 +2262,9 @@ static void usage(void)
           "  --json             machine-readable result on stdout (text goes to stderr)\n"
           "  --mem MB           EAL memory (-m), default estimated from scale and flows\n"
           "  --max-rss MB       abort when peak RSS exceeds this (default 12000)\n"
-          "  --seed N           generator seed\n",
+          "  --seed N           generator seed\n"
+          "  --kw-max-pkts N    keyword-scan only the first N packets of each flow (0 = all)\n"
+          "  --kw-max-bytes N   keyword-scan at most N bytes per packet (0 = all)\n",
           stderr);
 }
 
@@ -2368,7 +2373,7 @@ static int parse_skip(const char *s)
 static void parse_args(int argc, char **argv)
 {
     enum { O_USERS = 256, O_SCALE, O_FLOWS, O_PERW, O_PKT, O_SEC, O_REP, O_LC, O_MAIN, O_SCALING, O_STAGES,
-           O_ENGINE, O_HIT, O_MICRO, O_JSON, O_MEM, O_MAXRSS, O_SEED, O_KWB, O_SKIP, O_HELP };
+           O_ENGINE, O_HIT, O_MICRO, O_JSON, O_MEM, O_MAXRSS, O_SEED, O_KWB, O_SKIP, O_KWPK, O_KWBY, O_HELP };
     static const struct option lo[] = {
         {"users", required_argument, NULL, O_USERS}, {"scale", required_argument, NULL, O_SCALE},
         {"flows", required_argument, NULL, O_FLOWS}, {"flows-per-worker", no_argument, NULL, O_PERW},
@@ -2380,6 +2385,7 @@ static void parse_args(int argc, char **argv)
         {"json", no_argument, NULL, O_JSON}, {"mem", required_argument, NULL, O_MEM},
         {"max-rss", required_argument, NULL, O_MAXRSS}, {"seed", required_argument, NULL, O_SEED},
         {"kw-bases", required_argument, NULL, O_KWB}, {"skip-rules", required_argument, NULL, O_SKIP},
+        {"kw-max-pkts", required_argument, NULL, O_KWPK}, {"kw-max-bytes", required_argument, NULL, O_KWBY},
         {"help", no_argument, NULL, O_HELP}, {NULL, 0, NULL, 0},
     };
     int o, bad = 0;
@@ -2415,6 +2421,12 @@ static void parse_args(int argc, char **argv)
         case O_MAIN: G.main_lc = atoi(optarg); bad |= G.main_lc < 0 || G.main_lc >= RTE_MAX_LCORE; break;
         case O_SCALING: G.scaling = 1; break;
         case O_STAGES: G.stages = 1; break;
+        case O_KWPK:
+            G_kw_max_pkts = (uint32_t)strtoul(optarg, NULL, 10);
+            break;
+        case O_KWBY:
+            G_kw_max_bytes = (uint32_t)strtoul(optarg, NULL, 10);
+            break;
         case O_ENGINE:
             if (strcmp(optarg, "auto") == 0) G.engine = DF_KWE_AUTO;
             else if (strcmp(optarg, "builtin") == 0) G.engine = DF_KWE_BUILTIN;

@@ -341,6 +341,8 @@ static void fill_shared(struct df_app *a)
     sh->udp_timeout = c->udp_timeout;
     sh->nf_active_timeout = c->nf_enabled ? c->nf_active_timeout : 0;
     sh->dyn_default_timeout = c->dyn_timeout;
+    sh->kw_max_pkts = c->kw_max_pkts;
+    sh->kw_max_bytes = c->kw_max_bytes;
     memset(&sh->pcfg, 0, sizeof(sh->pcfg));
     for (unsigned i = 0; i < c->n_vxlan && i < DF_MAX_VXLAN_PORT; i++)
         sh->pcfg.vxlan_port[i] = c->vxlan_ports[i];

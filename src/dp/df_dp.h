@@ -70,6 +70,8 @@ struct df_shared {
     uint32_t          tcp_timeout, tcp_close_timeout, udp_timeout;
     uint32_t          nf_active_timeout;   /* 0 表示不导出 NetFlow */
     uint32_t          dyn_default_timeout;
+    uint32_t          kw_max_pkts;     /* 每条流只对前 N 个报文做关键字扫描，0 表示不限 */
+    uint32_t          kw_max_bytes;    /* 每个报文最多扫描的字节数，0 表示不限 */
     struct df_parse_cfg pcfg;
 
     struct df_user_sh u[DF_MAX_USER];
