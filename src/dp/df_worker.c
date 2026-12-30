@@ -344,7 +344,7 @@ static void tx_flush_port(struct df_worker *w, uint16_t port)
     if (w->tx_fn)
         sent = w->tx_fn(w->tx_ctx, port, b->m, b->n);
     else
-        sent = rte_eth_tx_burst(port, w->txq[port], b->m, b->n);
+        sent = rte_eth_tx_burst(w->sh->port_id[port], w->txq[port], b->m, b->n);
     for (uint16_t i = 0; i < sent; i++)
         w->st.tx_bytes += b->m[i]->pkt_len;
     w->st.tx_pkts += sent;

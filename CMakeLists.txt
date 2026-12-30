@@ -45,6 +45,32 @@ if(DPDK_FOUND)
   add_link_options(-Wl,--disable-new-dtags)
 endif()
 
+set(SRC ${CMAKE_CURRENT_SOURCE_DIR})
+
+# 文件存在时才加入（多人并行开发时新文件陆续出现）
+macro(df_add_if_exists list)
+  foreach(f ${ARGN})
+    if(EXISTS ${SRC}/${f})
+      list(APPEND ${list} ${f})
+    endif()
+  endforeach()
+endmacro()
+
+function(df_exe name src)
+  if(EXISTS ${SRC}/${src})
+    add_executable(${name} ${src})
+    target_link_libraries(${name} PRIVATE ${ARGN})
+  endif()
+endfunction()
+
+function(df_test name src)
+  if(EXISTS ${SRC}/${src})
+    add_executable(${name} ${src})
+    target_link_libraries(${name} PRIVATE ${ARGN})
+    add_test(NAME ${name} COMMAND ${name})
+  endif()
+endfunction()
+
 # ---------------- 不依赖 DPDK 的核心库 ----------------
 set(CORE_SRC
   src/common/df_util.c
@@ -55,9 +81,11 @@ set(CORE_SRC
   src/rule/df_kw.c
   src/rule/df_info.c
   src/rule/df_combo.c
+  src/ctrl/df_http.c
+  src/ctrl/df_rulejson.c
 )
 add_library(df_core STATIC ${CORE_SRC})
-target_include_directories(df_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(df_core PUBLIC ${SRC}/src)
 target_link_libraries(df_core PUBLIC Threads::Threads m)
 if(HS_FOUND)
   message(STATUS "Hyperscan ${HS_VERSION}: keyword engine = hyperscan")
@@ -69,13 +97,10 @@ endif()
 
 enable_testing()
 
-add_executable(test_parse tests/test_parse.c)
-target_link_libraries(test_parse PRIVATE df_core)
-add_test(NAME parse COMMAND test_parse)
-
-add_executable(test_core tests/test_core.c)
-target_link_libraries(test_core PRIVATE df_core)
-add_test(NAME core COMMAND test_core)
+df_test(test_parse tests/test_parse.c df_core)
+df_test(test_core  tests/test_core.c  df_core)
+df_test(test_http  tests/test_http.c  df_core)
+df_exe(dfctl tools/dfctl.c df_core)
 
 # ---------------- 依赖 DPDK 的数据面与控制面 ----------------
 if(DPDK_FOUND)
@@ -87,21 +112,43 @@ if(DPDK_FOUND)
     src/dp/df_action.c
     src/dp/df_worker.c
     src/ctrl/df_store.c
-    src/ctrl/df_rulejson.c
+    src/export/df_nf.c
   )
   add_library(df_dp STATIC ${DP_SRC})
-  target_include_directories(df_dp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(df_dp PUBLIC ${SRC}/src)
   target_link_libraries(df_dp PUBLIC df_core PkgConfig::DPDK)
   # DPDK 头文件里有 -Wshadow 等告警，按系统头文件处理
   target_include_directories(df_dp SYSTEM PUBLIC ${DPDK_INCLUDE_DIRS})
 
-  add_executable(test_dp tests/test_dp.c)
-  target_link_libraries(test_dp PRIVATE df_dp)
-  add_test(NAME dp COMMAND test_dp)
+  # 运行时：配置、端口、lcore 循环
+  set(RT_SRC)
+  df_add_if_exists(RT_SRC src/ctrl/df_config.c src/dp/df_port.c src/dp/df_lcore.c)
+  if(RT_SRC)
+    add_library(df_runtime STATIC ${RT_SRC})
+    target_link_libraries(df_runtime PUBLIC df_dp)
+  endif()
 
-  add_executable(test_pipe tests/test_pipe.c)
-  target_link_libraries(test_pipe PRIVATE df_dp)
-  add_test(NAME pipeline COMMAND test_pipe)
+  # 管理面：REST 接口、持久化日志
+  set(API_SRC)
+  df_add_if_exists(API_SRC src/ctrl/df_api.c src/ctrl/df_journal.c)
+  if(API_SRC)
+    add_library(df_api STATIC ${API_SRC})
+    target_link_libraries(df_api PUBLIC df_dp)
+  endif()
+
+  df_test(test_dp   tests/test_dp.c   df_dp)
+  df_test(test_pipe tests/test_pipe.c df_dp)
+  df_test(test_nf   tests/test_nf.c   df_dp)
+  df_exe(dfbench tools/dfbench.c df_dp)
+  if(TARGET df_api)
+    df_test(test_api tests/test_api.c df_api)
+  endif()
+  if(TARGET df_runtime)
+    df_test(test_config tests/test_config.c df_runtime)
+  endif()
+  if(TARGET df_runtime AND TARGET df_api)
+    df_exe(dfwd src/main.c df_runtime df_api)
+  endif()
 else()
   message(STATUS "DPDK not found: only building DPDK-independent libraries")
 endif()
@@ -112,13 +159,19 @@ if(DF_FUZZ)
   endif()
   # 被测代码需要覆盖率插桩，libFuzzer 才能按覆盖率引导变异
   add_library(df_core_fuzz STATIC ${CORE_SRC})
-  target_include_directories(df_core_fuzz PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(df_core_fuzz PUBLIC ${SRC}/src)
   target_compile_options(df_core_fuzz PRIVATE -fsanitize=fuzzer-no-link)
-  target_link_libraries(df_core_fuzz PUBLIC m)
-  foreach(f fuzz_parse fuzz_proto fuzz_json)
-    add_executable(${f} tests/${f}.c)
-    target_link_libraries(${f} PRIVATE df_core_fuzz)
-    target_compile_options(${f} PRIVATE -fsanitize=fuzzer)
-    target_link_options(${f} PRIVATE -fsanitize=fuzzer)
+  target_link_libraries(df_core_fuzz PUBLIC Threads::Threads m)
+  if(HS_FOUND)
+    target_compile_definitions(df_core_fuzz PUBLIC DF_HAVE_HYPERSCAN=1)
+    target_link_libraries(df_core_fuzz PUBLIC PkgConfig::HS)
+  endif()
+  foreach(f fuzz_parse fuzz_proto fuzz_json fuzz_http)
+    if(EXISTS ${SRC}/tests/${f}.c)
+      add_executable(${f} tests/${f}.c)
+      target_link_libraries(${f} PRIVATE df_core_fuzz)
+      target_compile_options(${f} PRIVATE -fsanitize=fuzzer)
+      target_link_options(${f} PRIVATE -fsanitize=fuzzer)
+    endif()
   endforeach()
 endif()

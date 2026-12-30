@@ -1,0 +1,66 @@
+{
+  "eal": ["-l", "0-17,36-53", "-n", "4", "--file-prefix", "dfwd",
+          "-a", "0000:3b:00.0", "-a", "0000:3b:00.1",
+          "-a", "0000:86:00.0", "-a", "0000:86:00.1"],
+  "device_id": 1,
+  "slot_id": 1,
+  "match_layer": "inner",
+  "rx_mode": "direct",
+  "dispatch_hash": "5tuple",
+  "vxlan_ports": [4789],
+  "ports": [
+    {"name": "in0",  "dev": "0000:3b:00.0", "rx": true,  "tx": false, "mtu": 9000},
+    {"name": "in1",  "dev": "0000:86:00.0", "rx": true,  "tx": false, "mtu": 9000},
+    {"name": "out0", "dev": "0000:3b:00.1", "rx": false, "tx": true,  "mtu": 9000},
+    {"name": "out1", "dev": "0000:86:00.1", "rx": false, "tx": true,  "mtu": 9000}
+  ],
+  "port_groups": [
+    {"name": "lb", "members": ["out0", "out1"]}
+  ],
+  "workers": "2-17,38-53",
+  "dispatchers": "",
+  "rx_desc": 4096,
+  "tx_desc": 4096,
+  "burst": 32,
+  "mbufs_per_socket": 524288,
+  "mbuf_data_room": 2176,
+  "ring_size": 4096,
+  "flow": {
+    "capacity": 12000000,
+    "tcp_timeout": 300,
+    "tcp_close_timeout": 10,
+    "udp_timeout": 60,
+    "on_full": "bypass",
+    "reasm_bufs": 4096
+  },
+  "info_max_pkts": 4,
+  "dynamic_timeout": 300,
+  "session_dmac_oui": "02:00:5e",
+  "stats_all_hits": true,
+  "keyword_engine": "auto",
+  "acl_max_size_mb": 0,
+  "limits": {
+    "exact4": 2000000, "exact6": 1000000, "mask": 100000, "keyword": 10000,
+    "host": 100000, "url": 100000, "sni": 100000, "combo": 5000
+  },
+  "netflow": {
+    "enabled": true,
+    "version": 9,
+    "collectors": ["192.0.2.10:2055"],
+    "active_timeout": 60,
+    "source_id": 1,
+    "template_interval": 60
+  },
+  "mgmt": {
+    "listen": "127.0.0.1:8080",
+    "admin_token_env": "DFWD_ADMIN_TOKEN",
+    "data_dir": "/var/lib/dfwd",
+    "max_body_mb": 512
+  },
+  "users": [
+    {"name": "user0", "token_env": "DFWD_TOKEN_USER0"},
+    {"name": "user1", "token_env": "DFWD_TOKEN_USER1"},
+    {"name": "user2", "token_env": "DFWD_TOKEN_USER2"},
+    {"name": "user3", "token_env": "DFWD_TOKEN_USER3"}
+  ]
+}

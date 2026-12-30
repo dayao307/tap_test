@@ -77,7 +77,8 @@ struct df_shared {
     struct df_rt     *rt;              /* RCU 指针 */
     struct rte_rcu_qsbr *qs;
 
-    uint16_t          nports;
+    uint16_t          nports;          /* 端口按配置文件顺序编号，规则和统计里用这个下标 */
+    uint16_t          port_id[DF_MAX_PORTS];   /* 下标 -> DPDK port id */
     char              port_name[DF_MAX_PORTS][32];
     uint8_t           port_up[DF_MAX_PORTS];
     uint16_t          ngroups;
