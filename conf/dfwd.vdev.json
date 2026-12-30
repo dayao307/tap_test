@@ -52,7 +52,7 @@
   "mgmt": {
     "listen": "127.0.0.1:18082",
     "admin_token": "vdev-admin-token",
-    "data_dir": "build-a2/vdev-data",
+    "data_dir": "build/vdev-data",
     "max_body_mb": 16
   },
   "users": [
