@@ -144,10 +144,12 @@ static void l3_enter(struct ctx *c, int idx, uint8_t family,
 
     c->n_l3++;
     m->inner_l3 = (uint8_t)idx;
+    m->inner_l3_end = (uint16_t)c->end;
     m->inner_l4 = DF_IDX_NONE;
     m->frag = 0;
     if (c->n_l3 == 1) {
         m->outer_l3 = (uint8_t)idx;
+        m->outer_l3_end = (uint16_t)c->end;
         m->key_outer = *k;
     }
 }
@@ -312,8 +314,10 @@ static enum st st_ipv4(struct ctx *c)
     l3_enter(c, idx, DF_AF_V4, h + 12, h + 16, 4);
 
     fo = rd16(h + 6);
-    if (fo & 0x3fff)          /* MF 或分片偏移非 0 */
+    if (fo & 0x3fff) {        /* MF 或分片偏移非 0 */
         c->m->frag = DF_FRAG_IS_FRAG | ((fo & 0x1fff) == 0 ? DF_FRAG_FIRST : 0);
+        c->m->frag_id = rd16(h + 4);
+    }
 
     c->proto = h[9];
     c->off += ihl;
@@ -369,6 +373,7 @@ static enum st st_ipv6(struct ctx *c)
                 return fail(c, DF_ANOM_TRUNC);
             fo = rd16(e + 2);
             c->m->frag = DF_FRAG_IS_FRAG | ((fo >> 3) == 0 ? DF_FRAG_FIRST : 0);
+            c->m->frag_id = rd32(e + 4);
             nh = e[0];
             c->off += 8;
             if (fo >> 3) {    /* 非首片 */

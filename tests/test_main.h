@@ -28,4 +28,39 @@ extern int t_checks;
         }                                                                  \
     } while (0)
 
+#define CHECK_STR(a, b)                                                    \
+    do {                                                                   \
+        const char *_a = (a), *_b = (b);                                   \
+        t_checks++;                                                        \
+        if (_a == NULL || _b == NULL || strcmp(_a, _b) != 0) {             \
+            t_fail++;                                                      \
+            fprintf(stderr, "  FAIL %s:%d: %s == %s (\"%s\" != \"%s\")\n", \
+                    __FILE__, __LINE__, #a, #b, _a ? _a : "(null)", _b ? _b : "(null)"); \
+        }                                                                  \
+    } while (0)
+
+struct t_case {
+    const char *name;
+    void (*fn)(void);
+};
+
+static inline int t_run(const struct t_case *tc, size_t n)
+{
+    int failed = 0;
+
+    for (size_t i = 0; i < n; i++) {
+        int before = t_fail;
+        tc[i].fn();
+        if (t_fail != before) {
+            failed++;
+            printf("[FAIL] %s\n", tc[i].name);
+        } else {
+            printf("[ OK ] %s\n", tc[i].name);
+        }
+        fflush(stdout);
+    }
+    printf("%d checks, %d failed, %d/%zu tests failed\n", t_checks, t_fail, failed, n);
+    return t_fail ? 1 : 0;
+}
+
 #endif /* TEST_MAIN_H */

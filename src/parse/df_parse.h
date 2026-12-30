@@ -86,6 +86,10 @@ struct df_pkt_meta {
     uint32_t mpls_label[DF_MAX_MPLS];
 
     uint32_t spi;            /* ESP/AH 的 SPI，主机字节序 */
+    uint32_t frag_id;        /* 最内层 IP 分片标识（IPv4 ID 或 IPv6 Fragment Identification） */
+
+    uint16_t outer_l3_end;   /* 第一个 L3 数据报的结尾（按 IP 长度字段） */
+    uint16_t inner_l3_end;   /* 最后一个 L3 数据报的结尾 */
 
     uint16_t payload_off;    /* 最内层载荷起点 */
     uint16_t payload_len;    /* 按 IP 长度字段修正，不含以太网填充 */
