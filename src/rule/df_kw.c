@@ -575,8 +575,14 @@ struct df_kw_db *df_kw_build(const struct df_kw_pat *pats, uint32_t n, unsigned 
         DF_ERRF(e, "out of memory");
         return NULL;
     }
-    if (engine == DF_KWE_AUTO)
+    if (engine == DF_KWE_AUTO) {
+#if defined(__aarch64__)
+        /* Ubuntu 24.04 的 Vectorscan 5.4.9 编译某些带字符类的模式会崩溃（CI 复现），ARM 上默认用内置引擎 */
+        engine = DF_KWE_BUILTIN;
+#else
         engine = df_kw_hs_available() ? DF_KWE_HYPERSCAN : DF_KWE_BUILTIN;
+#endif
+    }
     if (engine == DF_KWE_HYPERSCAN && !df_kw_hs_available()) {
         DF_ERRF(e, "hyperscan support not compiled in");
         free(db);

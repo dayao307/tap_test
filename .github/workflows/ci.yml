@@ -351,9 +351,17 @@ jobs:
               --skip-rules exact4,exact6,mask,host,url,sni,combo --micro >> "$out/full-$e.txt" 2>&1 || status=1
             grep -vE '^EAL|^TELEMETRY|window [0-9]' "$out/full-$e.txt" | tail -60
           done
+          # 4 个用户满配（Hyperscan）：规则各自独立，关键字库合并
+          if grep -q '^HS_FOUND:INTERNAL=1' build/CMakeCache.txt; then
+            echo "== dfbench 4 users full scale --engine hyperscan" > "$out/full4-hyperscan.txt"
+            ./build/dfbench --users 4 --scale 1.0 --flows 1000000 --seconds 4 --repeat 3 --engine hyperscan \
+              --max-rss 14000 >> "$out/full4-hyperscan.txt" 2>&1 || status=1
+            grep -vE '^EAL|^TELEMETRY|window [0-9]' "$out/full4-hyperscan.txt" | tail -40
+          fi
           { echo '### bench-smoke（只记录，不设阈值）'; echo '```'; cat "$out/machine.txt"
             for e in $engines; do cat "$out/bench-$e.txt"; done
             for e in $engines; do [ -f "$out/full-$e.txt" ] && grep -vE '^EAL|^TELEMETRY|window [0-9]' "$out/full-$e.txt"; done
+            [ -f "$out/full4-hyperscan.txt" ] && grep -vE '^EAL|^TELEMETRY|window [0-9]' "$out/full4-hyperscan.txt"
             echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
 
