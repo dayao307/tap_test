@@ -41,6 +41,9 @@ struct df_wstats {
     uint64_t info_found, reasm_used, reasm_fail;
     uint64_t frag_restored, frag_unknown;
     uint64_t nf_records, nf_drops;
+    uint64_t drop_jumbo;        /* 多段报文无法线性化（没有足够大的 mbuf） */
+    uint64_t cyc_busy;          /* 处理报文的 TSC 周期 */
+    uint64_t cyc_total;         /* 主循环总 TSC 周期；cyc_busy / cyc_total 即每核负载 */
     uint64_t tx_port[DF_MAX_PORTS];
 };
 
@@ -51,6 +54,7 @@ struct df_worker_cfg {
     int                 socket;
     uint32_t            flow_capacity;
     struct rte_mempool *mp;          /* 多用户复制用 */
+    struct rte_mempool *mp_big;      /* 可选：线性化巨帧用的大 mbuf 池（数据区 >= 最大帧长） */
     uint32_t            nf_ring_size;    /* 0 表示不导出 NetFlow */
     uint32_t            reasm_bufs;
     uint16_t            txq[DF_MAX_PORTS];
@@ -89,5 +93,7 @@ uint32_t df_worker_now(const struct df_worker *w);
 uint64_t df_worker_unix_ms(const struct df_worker *w, uint32_t rel_sec);
 /* 把统计缓存全部写回共享计数 */
 void df_worker_stats_flush(struct df_worker *w);
+/* lcore 主循环记账：busy 为本轮处理报文用的周期，total 为本轮总周期 */
+void df_worker_account(struct df_worker *w, uint64_t busy, uint64_t total);
 
 #endif /* DF_WORKER_H */

@@ -181,14 +181,16 @@ struct df_info_spec {
     char     pat[DF_INFO_MAX_LEN + 1];   /* HOST/SNI 已规范化：小写，去掉 "*." 前缀 */
 };
 
-#define DF_COMBO_MAX_COND 8
+#define DF_COMBO_MAX_COND   8   /* 每条组合规则的条件总数 */
+#define DF_COMBO_MAX_CLAUSE 4   /* "或"分支数：任一分支的全部条件成立即命中 */
 
 enum df_cond_type { DF_CT_MASK = 1, DF_CT_KW, DF_CT_HOST, DF_CT_SNI, DF_CT_URL };
 
 struct df_cond {
     uint8_t type;
     uint8_t neg;
-    uint16_t pad;
+    uint8_t clause;    /* 所属"或"分支 0..DF_COMBO_MAX_CLAUSE-1 */
+    uint8_t pad;
     uint32_t atom;     /* KW/HOST/SNI/URL：原子 ridx（由控制面分配） */
     union {
         struct df_mask_spec m;

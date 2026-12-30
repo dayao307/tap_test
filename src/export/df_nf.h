@@ -19,6 +19,7 @@ struct df_nf_enc {
     uint32_t tmpl_interval_ms;
     uint32_t pkts_since_tmpl;
     uint32_t tmpl_every_pkts;
+    uint32_t last_count;       /* 最近一次 df_nf_encode 实际编码的数据记录数 */
 };
 
 void df_nf_enc_init(struct df_nf_enc *e, int version, uint32_t source_id, uint64_t now_ms);

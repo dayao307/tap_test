@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <rte_cycles.h>
 #include <rte_ethdev.h>
 #include <rte_launch.h>
 #include <rte_lcore.h>
@@ -71,8 +72,10 @@ static int worker_main(void *arg)
 
     rte_rcu_qsbr_thread_register(qs, id);
     rte_rcu_qsbr_thread_online(qs, id);
+    /* 每轮记账：收到报文的轮次计为忙，用于每核负载（cyc_busy / cyc_total） */
     if (c->ring != NULL) {
         while (!a->stop) {
+            uint64_t t0 = rte_rdtsc(), t1;
             unsigned n = rte_ring_sc_dequeue_burst(c->ring, (void **)pkts, burst, NULL);
 
             /* in_port 用分发核写在私有区里的值 */
@@ -80,18 +83,26 @@ static int worker_main(void *arg)
                 df_worker_process(w, pkts, (uint16_t)n, 0);
             df_worker_tick(w);
             rte_rcu_qsbr_quiescent(qs, id);
+            t1 = rte_rdtsc();
+            df_worker_account(w, n ? t1 - t0 : 0, t1 - t0);
         }
     } else {
         while (!a->stop) {
+            uint64_t t0 = rte_rdtsc(), t1;
+            unsigned got = 0;
+
             for (uint16_t i = 0; i < c->nq; i++) {
                 const struct pollq *q = &c->q[i];
                 uint16_t n = rte_eth_rx_burst(q->port_id, q->queue, pkts, burst);
 
                 if (n)
                     df_worker_process(w, pkts, n, q->idx);
+                got += n;
             }
             df_worker_tick(w);
             rte_rcu_qsbr_quiescent(qs, id);
+            t1 = rte_rdtsc();
+            df_worker_account(w, got ? t1 - t0 : 0, t1 - t0);
         }
     }
     df_worker_flush(w);

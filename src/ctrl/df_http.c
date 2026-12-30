@@ -12,16 +12,37 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ctrl/df_http.h"
 
-#define HEAD_MAX 16384
+#define HEAD_MAX       16384
+#define HEAD_DEADLINE  5     /* 秒：读完请求头的总时限，防止慢客户端长时间占住控制线程 */
+#define BODY_MIN_RATE  (1u << 20)   /* 字节/秒：请求体最低速率，时限 = 10 秒 + 长度/速率 */
+
+static double mono_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
 
 struct df_http_srv {
     int    fd;
     size_t max_body;
 };
+
+static int parse_port(const char *s, uint16_t *port)
+{
+    char *end;
+    unsigned long v = strtoul(s, &end, 10);
+
+    if (*s == '\0' || *end != '\0' || v == 0 || v > 65535)
+        return -1;
+    *port = (uint16_t)v;
+    return 0;
+}
 
 struct df_http_srv *df_http_listen(const char *addr_port, size_t max_body, struct df_err *e)
 {
@@ -44,7 +65,15 @@ struct df_http_srv *df_http_listen(const char *addr_port, size_t max_body, struc
     host[colon - addr_port] = '\0';
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
-    sa.sin_port = htons((uint16_t)atoi(colon + 1));
+    {
+        uint16_t port;
+        if (parse_port(colon + 1, &port) < 0) {
+            DF_ERRF(e, "bad listen port in '%s'", addr_port);
+            free(s);
+            return NULL;
+        }
+        sa.sin_port = htons(port);
+    }
     if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
         DF_ERRF(e, "bad listen address '%s'", host);
         free(s);
@@ -102,6 +131,7 @@ static const char *status_text(int st)
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 409: return "Conflict";
+    case 408: return "Request Timeout";
     case 411: return "Length Required";
     case 413: return "Payload Too Large";
     case 431: return "Request Header Fields Too Large";
@@ -180,6 +210,15 @@ int df_http_parse_head(const char *buf, size_t len, struct df_http_req *rq, size
     }
     if (rq->path[0] != '/')
         return 400;
+    for (const char *c = rq->method; *c; c++)
+        if ((unsigned char)*c < 0x21 || (unsigned char)*c >= 0x7f)
+            return 400;
+    for (const char *c = rq->path; *c; c++)
+        if ((unsigned char)*c < 0x21 || (unsigned char)*c >= 0x7f)
+            return 400;
+    for (const char *c = rq->query; *c; c++)
+        if ((unsigned char)*c < 0x21 || (unsigned char)*c >= 0x7f)
+            return 400;
     p = line_end + 2;
     while (p < end) {
         const char *le = memchr(p, '\r', (size_t)(end - p) + 1), *colon;
@@ -201,8 +240,13 @@ int df_http_parse_head(const char *buf, size_t len, struct df_http_req *rq, size
                     return 400;
                 memcpy(num, v, vl);
                 num[vl] = '\0';
+                while (vl > 0 && (num[vl - 1] == ' ' || num[vl - 1] == '\t'))
+                    num[--vl] = '\0';
+                if (vl == 0 || num[0] < '0' || num[0] > '9')
+                    return 400;
+                errno = 0;
                 *content_len = (size_t)strtoull(num, &ep, 10);
-                if (*ep != '\0' || num[0] == '-')
+                if (*ep != '\0' || errno == ERANGE)
                     return 400;
             } else if (nl == 13 && strncasecmp(p, "authorization", 13) == 0) {
                 if (vl >= sizeof(rq->auth))
@@ -224,10 +268,11 @@ int df_http_poll(struct df_http_srv *s, int timeout_ms, df_http_handler h, void 
     struct pollfd pf = {.fd = s->fd, .events = POLLIN};
     struct df_http_req rq;
     struct df_http_resp rs;
-    struct timeval tv = {.tv_sec = 30};
+    struct timeval tv = {.tv_sec = 2};
     char *head;
     size_t have = 0, clen = 0, hlen = 0;
-    int fd, st, expect = 0, one = 1;
+    int fd, st = 431, expect = 0, one = 1;
+    double deadline;
 
     if (poll(&pf, 1, timeout_ms) <= 0)
         return 0;
@@ -243,8 +288,18 @@ int df_http_poll(struct df_http_srv *s, int timeout_ms, df_http_handler h, void 
         return -1;
     }
     /* 读到头部结束 */
+    deadline = mono_now() + HEAD_DEADLINE;
     for (;;) {
-        ssize_t r = read(fd, head + have, HEAD_MAX - have);
+        ssize_t r;
+        if (mono_now() > deadline) {
+            send_err(fd, 408, "request header timeout");
+            free(head);
+            close(fd);
+            return 1;
+        }
+        r = read(fd, head + have, HEAD_MAX - have);
+        if (r < 0 && (errno == EAGAIN || errno == EINTR))
+            continue;
         if (r <= 0) {
             free(head);
             close(fd);
@@ -282,8 +337,19 @@ int df_http_poll(struct df_http_srv *s, int timeout_ms, df_http_handler h, void 
         memcpy(rq.body, head + hlen, got);
         if (expect && got < clen)
             write_all(fd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+        deadline = mono_now() + 10.0 + (double)clen / BODY_MIN_RATE;
         while (got < clen) {
-            ssize_t r = read(fd, rq.body + got, clen - got);
+            ssize_t r;
+            if (mono_now() > deadline) {
+                send_err(fd, 408, "request body timeout");
+                free(rq.body);
+                free(head);
+                close(fd);
+                return 1;
+            }
+            r = read(fd, rq.body + got, clen - got);
+            if (r < 0 && (errno == EAGAIN || errno == EINTR))
+                continue;
             if (r <= 0) {
                 free(rq.body);
                 free(head);
@@ -319,6 +385,8 @@ int df_http_query(const struct df_http_req *rq, const char *key, char *out, size
         size_t seg = amp ? (size_t)(amp - p) : strlen(p);
         if (seg > kl && strncmp(p, key, kl) == 0 && p[kl] == '=') {
             size_t vl = seg - kl - 1;
+            if (outlen == 0)
+                return 1;
             if (vl >= outlen)
                 vl = outlen - 1;
             memcpy(out, p + kl + 1, vl);

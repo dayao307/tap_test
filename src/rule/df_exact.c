@@ -11,19 +11,20 @@
 
 #include "rule/df_exact.h"
 
+/* 8 字节对齐：rte_hash_crc 按 8 字节读取 key */
 struct df_ek4 {
     uint8_t  sip[4], dip[4];
     uint16_t sport, dport;
     uint8_t  proto;
     uint8_t  pad[3];
-};
+} __attribute__((aligned(8)));
 
 struct df_ek6 {
     uint8_t  sip[16], dip[16];
     uint16_t sport, dport;
     uint8_t  proto;
     uint8_t  pad[3];
-};
+} __attribute__((aligned(8)));
 
 struct df_exact {
     struct rte_hash  *h4, *h6;

@@ -267,7 +267,7 @@ jobs:
   # ---------------------------------------------------------------- 性能冒烟（只记录数据）
   bench-smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     # 只记录数据，不设阈值；dfbench 本身出错也不阻塞合并
     continue-on-error: true
     steps:
@@ -325,8 +325,20 @@ jobs:
             fi
             cat "$out/bench-$e.txt"
           done
+          # 满配（单用户，需求规格的全部规则容量），100 万条流；再单独测关键字引擎的每包开销
+          for e in $engines; do
+            [ "$e" = default ] && continue
+            echo "== dfbench full scale --engine $e" > "$out/full-$e.txt"
+            ./build/dfbench --scale 1.0 --flows 1000000 --seconds 4 --repeat 3 --engine $e >> "$out/full-$e.txt" 2>&1 || status=1
+            echo "== keyword only --engine $e" >> "$out/full-$e.txt"
+            ./build/dfbench --scale 1.0 --flows 1000000 --seconds 3 --repeat 1 --engine $e \
+              --skip-rules exact4,exact6,mask,host,url,sni,combo --micro >> "$out/full-$e.txt" 2>&1 || status=1
+            grep -vE '^EAL|^TELEMETRY|window [0-9]' "$out/full-$e.txt" | tail -60
+          done
           { echo '### bench-smoke（只记录，不设阈值）'; echo '```'; cat "$out/machine.txt"
-            for e in $engines; do cat "$out/bench-$e.txt"; done; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            for e in $engines; do cat "$out/bench-$e.txt"; done
+            for e in $engines; do [ -f "$out/full-$e.txt" ] && grep -vE '^EAL|^TELEMETRY|window [0-9]' "$out/full-$e.txt"; done
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
 
       - name: Upload bench output

@@ -7,7 +7,8 @@
 struct ccond {
     uint8_t  type;
     uint8_t  neg;
-    uint16_t pad;
+    uint8_t  clause;
+    uint8_t  pad;
     uint32_t arg;      /* 原子 ridx，或 masks[] 下标 */
 };
 
@@ -15,6 +16,7 @@ struct combo {
     uint32_t ridx;
     uint32_t cond_off;
     uint8_t  ncond;
+    uint8_t  clauses;  /* 位图：用到的分支 */
 };
 
 struct aidx {          /* 原子 -> 以它为肯定条件的组合规则 */
@@ -63,7 +65,7 @@ struct df_combo_db *df_combo_build(const struct df_combo_in *in, uint32_t n, str
         goto oom;
     for (uint32_t i = 0; i < n; i++) {
         const struct df_combo_spec *s = in[i].spec;
-        int trig = 0;
+        uint8_t used = 0, trig = 0;
 
         if (s->ncond == 0 || s->ncond > DF_COMBO_MAX_COND) {
             DF_ERRF(e, "combo rule %u: needs 1..%d conditions", in[i].ridx, DF_COMBO_MAX_COND);
@@ -71,13 +73,18 @@ struct df_combo_db *df_combo_build(const struct df_combo_in *in, uint32_t n, str
         }
         for (unsigned c = 0; c < s->ncond; c++) {
             const struct df_cond *d = &s->cond[c];
+            if (d->clause >= DF_COMBO_MAX_CLAUSE) {
+                DF_ERRF(e, "combo rule %u: at most %d OR branches", in[i].ridx, DF_COMBO_MAX_CLAUSE);
+                goto fail;
+            }
+            used |= (uint8_t)(1u << d->clause);
             if (is_atom(d->type)) {
                 if (!df_ridx_valid(d->atom)) {
                     DF_ERRF(e, "combo rule %u: condition %u has no atom", in[i].ridx, c);
                     goto fail;
                 }
                 if (!d->neg) {
-                    trig = 1;
+                    trig |= (uint8_t)(1u << d->clause);
                     ntrig++;
                 }
             } else if (d->type == DF_CT_MASK) {
@@ -87,8 +94,8 @@ struct df_combo_db *df_combo_build(const struct df_combo_in *in, uint32_t n, str
                 goto fail;
             }
         }
-        if (!trig) {
-            DF_ERRF(e, "combo rule %u: needs at least one positive keyword/host/sni/url condition",
+        if (trig != used) {
+            DF_ERRF(e, "combo rule %u: every branch needs at least one positive keyword/host/sni/url condition",
                     in[i].ridx);
             goto fail;
         }
@@ -119,6 +126,8 @@ struct df_combo_db *df_combo_build(const struct df_combo_in *in, uint32_t n, str
 
             cc->type = d->type;
             cc->neg = d->neg;
+            cc->clause = d->clause;
+            cb->clauses |= (uint8_t)(1u << d->clause);
             if (d->type == DF_CT_MASK) {
                 db->masks[nm] = d->u.m;
                 cc->arg = nm++;
@@ -208,11 +217,19 @@ void df_combo_eval(const struct df_combo_db *db, const uint32_t *atoms, unsigned
                 continue;
             if (ndone < DF_ARRAY_SIZE(done))
                 done[ndone++] = ci;
-            for (unsigned c = 0; c < cb->ncond && ok; c++) {
-                const struct ccond *cc = &db->conds[cb->cond_off + c];
-                int r = cc->type == DF_CT_MASK ? df_mask_match(&db->masks[cc->arg], m, inner, pkt)
+            {
+                uint8_t alive = cb->clauses;   /* 还没有被否决的分支 */
+                for (unsigned c = 0; c < cb->ncond && alive; c++) {
+                    const struct ccond *cc = &db->conds[cb->cond_off + c];
+                    int r;
+                    if (!(alive & (1u << cc->clause)))
+                        continue;
+                    r = cc->type == DF_CT_MASK ? df_mask_match(&db->masks[cc->arg], m, inner, pkt)
                                                : has_atom(atoms, natoms, cc->arg);
-                ok = cc->neg ? !r : r;
+                    if (cc->neg ? r : !r)
+                        alive &= (uint8_t)~(1u << cc->clause);
+                }
+                ok = alive != 0;
             }
             if (ok)
                 fn(cb->ridx, ctx);

@@ -69,6 +69,7 @@ static size_t enc_v5(struct df_nf_enc *e, const struct df_flowrec *r, unsigned n
         cnt++;
     }
     *used = i;
+    e->last_count = cnt;
     df_wr16(o, 5);
     df_wr16(o + 2, (uint16_t)cnt);
     df_wr32(o + 4, (uint32_t)(now - e->boot_ms));
@@ -189,6 +190,7 @@ static size_t enc_v9_ipfix(struct df_nf_enc *e, const struct df_flowrec *r, unsi
         df_wr16(set + 2, (uint16_t)(p - set));
     }
     *used = i;
+    e->last_count = nrec;
     if (nrec == 0 && !send_tmpl)
         return 0;
     if (ipfix) {
@@ -214,6 +216,8 @@ size_t df_nf_encode(struct df_nf_enc *e, const struct df_flowrec *recs, unsigned
                     uint8_t *out, size_t cap, unsigned *used)
 {
     *used = 0;
+    if (cap > 65535)
+        cap = 65535;   /* 报文头和集合的长度字段只有 16 位 */
     if (e->version == 5)
         return enc_v5(e, recs, n, now_ms, out, cap, used);
     return enc_v9_ipfix(e, recs, n, now_ms, out, cap, used);
@@ -242,39 +246,52 @@ static uint64_t ms_now(void)
 
 static void nf_send(struct df_nf_exporter *x, const uint8_t *b, size_t n)
 {
-    for (unsigned c = 0; c < x->nc; c++)
+    unsigned ok = 0;
+    for (unsigned c = 0; c < x->nc; c++) {
         if (sendto(x->fd, b, n, 0, (const struct sockaddr *)&x->dst[c], sizeof(x->dst[c])) < 0)
             x->errors++;
-    x->packets++;
+        else
+            ok++;
+    }
+    if (ok)
+        x->packets++;
+}
+
+/* 把所有 worker ring 里的记录取出来编码发送，返回处理的记录数 */
+static unsigned nf_drain(struct df_nf_exporter *x)
+{
+    struct df_flowrec recs[64];
+    uint8_t pkt[1400];
+    unsigned got = 0;
+
+    for (unsigned i = 0; i < x->nw; i++) {
+        struct rte_ring *r = df_worker_nf_ring(x->w[i]);
+        unsigned n;
+        if (r == NULL)
+            continue;
+        n = rte_ring_sc_dequeue_burst_elem(r, recs, sizeof(recs[0]), DF_ARRAY_SIZE(recs), NULL);
+        got += n;
+        for (unsigned off = 0; off < n;) {
+            unsigned used = 0;
+            size_t len = df_nf_encode(&x->enc, recs + off, n - off, ms_now(), pkt, sizeof(pkt), &used);
+            if (len)
+                nf_send(x, pkt, len);
+            if (used == 0)
+                break;
+            x->records += x->enc.last_count;
+            off += used;
+        }
+    }
+    return got;
 }
 
 static void *nf_main(void *arg)
 {
     struct df_nf_exporter *x = arg;
-    struct df_flowrec recs[64];
     uint8_t pkt[1400];
 
     while (!x->stop) {
-        unsigned got = 0;
-        for (unsigned i = 0; i < x->nw; i++) {
-            struct rte_ring *r = df_worker_nf_ring(x->w[i]);
-            unsigned n;
-            if (r == NULL)
-                continue;
-            n = rte_ring_sc_dequeue_burst_elem(r, recs, sizeof(recs[0]), DF_ARRAY_SIZE(recs), NULL);
-            got += n;
-            for (unsigned off = 0; off < n;) {
-                unsigned used = 0;
-                size_t len = df_nf_encode(&x->enc, recs + off, n - off, ms_now(), pkt, sizeof(pkt), &used);
-                if (len)
-                    nf_send(x, pkt, len);
-                if (used == 0)
-                    break;
-                x->records += used;
-                off += used;
-            }
-        }
-        if (got == 0) {
+        if (nf_drain(x) == 0) {
             /* 空闲时按需发送模板 */
             if (x->enc.version != 5 && ms_now() - x->enc.last_tmpl_ms >= x->enc.tmpl_interval_ms) {
                 unsigned used;
@@ -285,6 +302,9 @@ static void *nf_main(void *arg)
             usleep(1000);
         }
     }
+    /* 退出前把 ring 里剩下的记录发完 */
+    while (nf_drain(x) > 0)
+        ;
     return NULL;
 }
 
@@ -319,7 +339,16 @@ struct df_nf_exporter *df_nf_start(const struct df_nf_cfg *c, struct df_worker *
         memcpy(host, c->collectors[i], hl);
         host[hl] = '\0';
         x->dst[x->nc].sin_family = AF_INET;
-        x->dst[x->nc].sin_port = htons((uint16_t)atoi(colon + 1));
+        {
+            char *end;
+            unsigned long port = strtoul(colon + 1, &end, 10);
+            if (colon[1] == '\0' || *end != '\0' || port == 0 || port > 65535) {
+                DF_ERRF(e, "bad collector port in '%s'", c->collectors[i]);
+                free(x);
+                return NULL;
+            }
+            x->dst[x->nc].sin_port = htons((uint16_t)port);
+        }
         if (inet_pton(AF_INET, host, &x->dst[x->nc].sin_addr) != 1) {
             DF_ERRF(e, "bad collector address '%s'", host);
             free(x);

@@ -94,6 +94,8 @@ struct df_config {
 
     unsigned           nusers;
     struct df_user_cfg users[DF_MAX_USER];
+
+    int      log_level;             /* "log_level": "err" | "warn" | "info" | "debug" */
 };
 
 struct df_app {
@@ -108,6 +110,7 @@ struct df_app {
     unsigned            disp_lcore[DF_MAX_WORKERS];
     struct rte_ring    *wring[DF_MAX_WORKERS];      /* dispatch 模式：每 worker 一个输入 ring */
     struct rte_mempool *pool[8];                   /* 每 NUMA 节点一个 */
+    struct rte_mempool *pool_big[8];               /* MTU 超过 mbuf 数据区时：线性化巨帧用的大 mbuf 池 */
 
     struct df_nf_exporter *nf;
     struct df_http_srv    *http;

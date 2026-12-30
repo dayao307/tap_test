@@ -1075,6 +1075,17 @@ int df_store_prio_batch(struct df_store *s, unsigned u, const uint32_t *ids, con
         DF_ERRF(e, "no such user %u", u);
         return -EINVAL;
     }
+    /* 先全部校验，保证一批修改要么全部生效要么全部不生效 */
+    for (unsigned i = 0; i < n; i++) {
+        if (prios[i] > DF_PRIO_MAX) {
+            DF_ERRF(e, "rule %u: priority must be 0..%u", ids[i], DF_PRIO_MAX);
+            return -EINVAL;
+        }
+        if (idmap_get(&s->u[u].map, ids[i]) == 0) {
+            DF_ERRF(e, "rule %u not found", ids[i]);
+            return -ENOENT;
+        }
+    }
     for (unsigned i = 0; i < n && rc == 0; i++)
         rc = set_prio(s, u, ids[i], prios[i], &kinds, e);
     gen_bump(s, u);

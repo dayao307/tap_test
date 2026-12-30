@@ -265,6 +265,23 @@ static void test_kw_hyperscan(void)
     kw_semantics(DF_KWE_HYPERSCAN);
 }
 
+/* 命中集合（按模式 id 置位，重复报告不影响结果） */
+struct hset {
+    uint32_t n;
+    uint8_t  bits[512];
+};
+
+static int on_set(uint32_t id, const void *opaque, void *c)
+{
+    struct hset *h = c;
+    (void)opaque;
+    if (id < sizeof(h->bits) * 8 && !(h->bits[id / 8] & (1u << (id % 8)))) {
+        h->bits[id / 8] |= (uint8_t)(1u << (id % 8));
+        h->n++;
+    }
+    return 0;
+}
+
 /* 内置引擎与 Hyperscan 的差分测试：随机模式、随机数据，命中集合必须一致 */
 static void test_kw_differential(void)
 {
@@ -274,7 +291,7 @@ static void test_kw_differential(void)
     struct df_kw_db *a, *b;
     struct df_err e;
     uint64_t s = 12345;
-    unsigned mismatches = 0;
+    unsigned mismatches = 0, total_hits = 0;
 
     if (!df_kw_hs_available()) {
         printf("  (hyperscan not compiled in, skipped)\n");
@@ -303,22 +320,19 @@ static void test_kw_differential(void)
     CHECK(a && b);
     for (int t = 0; a && b && t < NBUF; t++) {
         uint8_t d[64];
-        struct hits ha = {0}, hb = {0};
+        struct hset ha, hb;
         uint32_t n = (uint32_t)(RND() % sizeof(d));
         for (uint32_t j = 0; j < n; j++)
             d[j] = (uint8_t)('a' + RND() % 4);
-        df_kw_scan(a, 0, 0, d, n, on_hit, &ha);
-        df_kw_scan(b, 0, 0, d, n, on_hit, &hb);
-        if (ha.n != hb.n) {
+        memset(&ha, 0, sizeof(ha));
+        memset(&hb, 0, sizeof(hb));
+        df_kw_scan(a, 0, 0, d, n, on_set, &ha);
+        df_kw_scan(b, 0, 0, d, n, on_set, &hb);
+        if (memcmp(ha.bits, hb.bits, sizeof(ha.bits)) != 0)
             mismatches++;
-            continue;
-        }
-        for (uint32_t k = 0; k < ha.n; k++)
-            if (!has(&hb, ha.id[k])) {
-                mismatches++;
-                break;
-            }
+        total_hits += ha.n;
     }
+    printf("  %d buffers, %u distinct hits (builtin vs hyperscan)\n", NBUF, total_hits);
 #undef RND
     CHECK_EQ(mismatches, 0);
     df_kw_free(a);

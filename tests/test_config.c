@@ -549,9 +549,14 @@ static void test_parse_lcores(void)
     CHECK_EQ(df_parse_lcores("7,3", l, 8), 2);       /* 保持书写顺序 */
     CHECK(l[0] == 7 && l[1] == 3);
     CHECK_EQ(df_parse_lcores("4-4", l, 8), 1);
-    CHECK_EQ(df_parse_lcores("0-255", l, 256), 256);
-    CHECK_EQ(l[255], 255);
-    CHECK_EQ(df_parse_lcores("255", l, 1), 1);
+    {
+        char top[32];
+        snprintf(top, sizeof(top), "0-%d", RTE_MAX_LCORE - 1);   /* 上限取决于 DPDK 编译选项 */
+        CHECK_EQ(df_parse_lcores(top, l, RTE_MAX_LCORE), RTE_MAX_LCORE);
+        CHECK_EQ(l[RTE_MAX_LCORE - 1], RTE_MAX_LCORE - 1);
+        snprintf(top, sizeof(top), "%d", RTE_MAX_LCORE - 1);
+        CHECK_EQ(df_parse_lcores(top, l, 1), 1);
+    }
 
     CHECK_EQ(df_parse_lcores(NULL, l, 8), -1);
     CHECK_EQ(df_parse_lcores("256", l, 8), -1);        /* 超过 RTE_MAX_LCORE */

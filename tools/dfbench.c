@@ -1365,7 +1365,7 @@ static int lcore_main(void *arg)
     cfg.manual_time = 1;
     wc->w = df_worker_create(&SH, &cfg, &e);
     if (wc->w == NULL) {
-        snprintf(wc->err, sizeof(wc->err), "worker create: %s", e.msg);
+        snprintf(wc->err, sizeof(wc->err), "worker create: %.200s", e.msg);
         __atomic_fetch_add(&CTL.ready, 1, __ATOMIC_RELEASE);
         __atomic_fetch_add(&CTL.done, 1, __ATOMIC_RELEASE);
         return -1;

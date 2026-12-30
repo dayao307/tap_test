@@ -1018,11 +1018,11 @@ static void run_exporter(int version)
     /* 统计：导出线程发送后才累加，稍等 */
     for (int i = 0; i < 100; i++) {
         df_nf_stats(x, &recs, &pkts, &errs);
-        if (recs >= 5)
+        if (recs >= (version == 5 ? 4u : 5u))
             break;
         usleep(10000);
     }
-    CHECK_EQ(recs, 5);          /* v5 跳过的 IPv6 记录也计入 */
+    CHECK_EQ(recs, version == 5 ? 4 : 5);   /* 只统计实际编码的记录：v5 不导出那条 IPv6 记录 */
     CHECK(pkts >= 1);
     CHECK_EQ(errs, 0);
     df_nf_stop(x);

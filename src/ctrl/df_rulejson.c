@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 #include <arpa/inet.h>
+#include <stdarg.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -284,6 +285,33 @@ static void mask_defaults(struct df_mask_spec *m)
 
 #define FAIL(...) do { DF_ERRF(e, __VA_ARGS__); return -1; } while (0)
 
+/* 未知字段一律报错：拼错的字段名不能让规则被悄悄放宽 */
+static int check_keys(const struct df_jval *v, const char *what, struct df_err *e, ...)
+{
+    for (uint32_t i = 0; v && v->type == DF_JOBJ && i < v->n; i++) {
+        const char *k = v->u.kids[i].key;
+        const char *a;
+        va_list ap;
+        int ok = 0;
+
+        va_start(ap, e);
+        while ((a = va_arg(ap, const char *)) != NULL)
+            if (strcmp(a, k) == 0) {
+                ok = 1;
+                break;
+            }
+        va_end(ap);
+        if (!ok)
+            FAIL("%s: unknown field '%.64s'", what, k);
+    }
+    return 0;
+}
+
+#define MASK_KEYS "sip", "dip", "sport", "dport", "proto", "bidir", "smac", "dmac", "vlan", \
+                  "ethertype", "payload_len", "tcp_flags"
+#define KW_KEYS   "base", "pattern", "mask", "offset"
+#define INFO_KEYS "pattern", "match"
+
 static int parse_mask(const struct df_jval *v, struct df_mask_spec *m, struct df_err *e)
 {
     const struct df_jval *x;
@@ -320,9 +348,11 @@ static int parse_mask(const struct df_jval *v, struct df_mask_spec *m, struct df
         m->wide = 1;
     }
     if ((x = df_json_get(v, "vlan"))) {
-        if (get_range16(x, &m->vlan_lo, &m->vlan_hi) < 0 || m->vlan_hi > 4095)
-            FAIL("bad vlan");
-        m->wide = 1;
+        if (get_range16(x, &m->vlan_lo, &m->vlan_hi) < 0 ||
+            (m->vlan_hi > 4095 && !(m->vlan_lo == 0 && m->vlan_hi == 0xffff)))
+            FAIL("bad vlan (0..4095, range or \"any\")");
+        if (!(m->vlan_lo == 0 && m->vlan_hi == 0xffff))
+            m->wide = 1;
     }
     if ((x = df_json_get(v, "ethertype"))) {
         if (get_valmask(x, 0xffff, &a, &b) < 0)
@@ -427,7 +457,8 @@ static int parse_kw(const struct df_jval *v, struct df_kw_spec *k, int allow_fil
     if (parse_offset(df_json_get(v, "offset"), k, e) < 0)
         return -1;
     if (allow_filter && (mv = df_json_get(v, "filter"))) {
-        if (mv->type != DF_JOBJ || parse_mask(mv, &k->filter, e) < 0)
+        if (mv->type != DF_JOBJ || check_keys(mv, "keyword filter", e, MASK_KEYS, NULL) < 0 ||
+            parse_mask(mv, &k->filter, e) < 0)
             return -1;
         k->has_filter = 1;
     }
@@ -505,37 +536,73 @@ static int parse_exact(const struct df_jval *v, struct df_exact_spec *x, struct 
     return 0;
 }
 
+static int parse_cond(const struct df_jval *cv, struct df_cond *d, uint8_t clause, unsigned idx,
+                      struct df_err *e)
+{
+    const char *t = df_json_str(cv, "type", "");
+
+    if (cv->type != DF_JOBJ)
+        FAIL("combo condition %u must be an object", idx);
+    d->neg = (uint8_t)df_json_bool(cv, "not", 0);
+    d->clause = clause;
+    if (strcmp(t, "mask") == 0) {
+        d->type = DF_CT_MASK;
+        if (check_keys(cv, "combo condition", e, "type", "not", MASK_KEYS, NULL) < 0)
+            return -1;
+        return parse_mask(cv, &d->u.m, e);
+    }
+    if (strcmp(t, "keyword") == 0) {
+        d->type = DF_CT_KW;
+        if (check_keys(cv, "combo condition", e, "type", "not", KW_KEYS, NULL) < 0)
+            return -1;
+        return parse_kw(cv, &d->u.kw, 0, e);
+    }
+    if (strcmp(t, "host") == 0 || strcmp(t, "sni") == 0 || strcmp(t, "url") == 0) {
+        d->type = t[0] == 'h' ? DF_CT_HOST : t[0] == 's' ? DF_CT_SNI : DF_CT_URL;
+        if (check_keys(cv, "combo condition", e, "type", "not", INFO_KEYS, NULL) < 0)
+            return -1;
+        return parse_info(cv, t[0] == 'h' ? DF_RT_HOST : t[0] == 's' ? DF_RT_SNI : DF_RT_URL,
+                          &d->u.info, e);
+    }
+    FAIL("combo condition %u: type must be mask/keyword/host/sni/url", idx);
+}
+
+/*
+ * "conds": [条件...]                 所有条件同时成立
+ * "any":   [[条件...], [条件...]]    任一分支的所有条件同时成立（最多 4 个分支）
+ */
 static int parse_combo(const struct df_jval *v, struct df_combo_spec *c, struct df_err *e)
 {
-    const struct df_jval *conds = df_json_get(v, "conds");
+    const struct df_jval *conds = df_json_get(v, "conds"), *any = df_json_get(v, "any");
+    unsigned n = 0;
 
     memset(c, 0, sizeof(*c));
-    if (conds == NULL || conds->type != DF_JARR || conds->n == 0 || conds->n > DF_COMBO_MAX_COND)
-        FAIL("combo rule needs \"conds\": 1..%d conditions", DF_COMBO_MAX_COND);
-    for (uint32_t i = 0; i < conds->n; i++) {
-        const struct df_jval *cv = &conds->u.kids[i];
-        const char *t = df_json_str(cv, "type", "");
-        struct df_cond *d = &c->cond[i];
-
-        d->neg = (uint8_t)df_json_bool(cv, "not", 0);
-        if (strcmp(t, "mask") == 0) {
-            d->type = DF_CT_MASK;
-            if (parse_mask(cv, &d->u.m, e) < 0)
+    if ((conds == NULL) == (any == NULL))
+        FAIL("combo rule needs either \"conds\" (AND) or \"any\" (OR of AND-lists)");
+    if (conds) {
+        if (conds->type != DF_JARR || conds->n == 0 || conds->n > DF_COMBO_MAX_COND)
+            FAIL("combo \"conds\" needs 1..%d conditions", DF_COMBO_MAX_COND);
+        for (uint32_t i = 0; i < conds->n; i++)
+            if (parse_cond(&conds->u.kids[i], &c->cond[n++], 0, i, e) < 0)
                 return -1;
-        } else if (strcmp(t, "keyword") == 0) {
-            d->type = DF_CT_KW;
-            if (parse_kw(cv, &d->u.kw, 0, e) < 0)
-                return -1;
-        } else if (strcmp(t, "host") == 0 || strcmp(t, "sni") == 0 || strcmp(t, "url") == 0) {
-            d->type = t[0] == 'h' ? DF_CT_HOST : t[0] == 's' ? DF_CT_SNI : DF_CT_URL;
-            if (parse_info(cv, t[0] == 'h' ? DF_RT_HOST : t[0] == 's' ? DF_RT_SNI : DF_RT_URL,
-                           &d->u.info, e) < 0)
-                return -1;
-        } else {
-            FAIL("combo condition %u: type must be mask/keyword/host/sni/url", i);
+    } else {
+        if (any->type != DF_JARR || any->n == 0 || any->n > DF_COMBO_MAX_CLAUSE)
+            FAIL("combo \"any\" needs 1..%d branches", DF_COMBO_MAX_CLAUSE);
+        for (uint32_t b = 0; b < any->n; b++) {
+            const struct df_jval *br = &any->u.kids[b];
+            if (br->type != DF_JARR || br->n == 0)
+                FAIL("combo branch %u must be a non-empty array of conditions", b);
+            for (uint32_t i = 0; i < br->n; i++) {
+                unsigned idx = n;
+                if (n >= DF_COMBO_MAX_COND)
+                    FAIL("combo rule has more than %d conditions in total", DF_COMBO_MAX_COND);
+                if (parse_cond(&br->u.kids[i], &c->cond[idx], (uint8_t)b, idx, e) < 0)
+                    return -1;
+                n++;
+            }
         }
     }
-    c->ncond = (uint8_t)conds->n;
+    c->ncond = (uint8_t)n;
     return 0;
 }
 
@@ -549,6 +616,10 @@ int df_action_from_json(const struct df_jval *v, unsigned user, const struct df_
     memset(a, 0, sizeof(*a));
     if (v == NULL || v->type != DF_JOBJ)
         FAIL("action must be an object");
+    if (check_keys(v, "action", e, "verdict", "port", "group", "truncate", "header_only", "strip",
+                   "sample", "sample_mode", "drop_tcp_no_payload", "session_dmac", "fix_len",
+                   "bind_dynamic", "mark", "first_n", "dynamic_timeout", "encap", NULL) < 0)
+        return -1;
     verdict = df_json_str(v, "verdict", "forward");
     if (strcmp(verdict, "drop") == 0)
         return 0;
@@ -660,6 +731,35 @@ int df_rule_from_json(const struct df_jval *v, unsigned user, const struct df_na
     if (type < 0)
         FAIL("rule %u: type must be exact/mask/keyword/host/url/sni/combo", r->rule_id);
     r->type = (uint8_t)type;
+    {
+        /* "state"、"stats" 是查询接口的输出字段，导出后直接导入时忽略 */
+        int kc;
+        switch (type) {
+        case DF_RT_EXACT:
+            kc = check_keys(v, "rule", e, "id", "type", "prio", "action", "state", "stats",
+                            "sip", "dip", "sport", "dport", "proto", "bidir", NULL);
+            break;
+        case DF_RT_MASK:
+            kc = check_keys(v, "rule", e, "id", "type", "prio", "action", "state", "stats", MASK_KEYS, NULL);
+            break;
+        case DF_RT_KW:
+            kc = check_keys(v, "rule", e, "id", "type", "prio", "action", "state", "stats", KW_KEYS,
+                            "filter", NULL);
+            break;
+        case DF_RT_COMBO:
+            kc = check_keys(v, "rule", e, "id", "type", "prio", "action", "state", "stats", "conds", "any",
+                            NULL);
+            break;
+        default:
+            kc = check_keys(v, "rule", e, "id", "type", "prio", "action", "state", "stats", INFO_KEYS, NULL);
+            break;
+        }
+        if (kc < 0) {
+            char tmp[200];
+            snprintf(tmp, sizeof(tmp), "%.199s", e ? e->msg : "");
+            FAIL("rule %u: %s", r->rule_id, tmp);
+        }
+    }
     if (df_action_from_json(df_json_get(v, "action"), user, nm, &r->act, e) < 0) {
         char tmp[200];
         snprintf(tmp, sizeof(tmp), "%.199s", e ? e->msg : "");
@@ -697,16 +797,20 @@ int df_encap_from_json(const struct df_jval *v, struct df_encap *en, struct df_e
     memset(en, 0, sizeof(*en));
     if (v == NULL || v->type != DF_JOBJ)
         FAIL("encap must be an object");
+    if (check_keys(v, "encap", e, "name", "hex", "fields", NULL) < 0)
+        return -1;
     memset(&hex, 0, sizeof(hex));
     if (df_json_get(v, "hex") == NULL)
         FAIL("encap needs \"hex\"");
     hex = *df_json_get(v, "hex");
+    char buf[DF_ENCAP_MAX_LEN * 3 + 8];
     if (hex.type == DF_JSTR && strncmp(hex.u.str, "hex:", 4) != 0) {
         /* 允许不带 hex: 前缀 */
-        static char buf[DF_ENCAP_MAX_LEN * 3 + 8];
-        snprintf(buf, sizeof(buf), "hex:%s", hex.u.str);
+        int w = snprintf(buf, sizeof(buf), "hex:%s", hex.u.str);
+        if (w < 0 || (size_t)w >= sizeof(buf))
+            FAIL("encap hex too long (max %d bytes)", DF_ENCAP_MAX_LEN);
         hex.u.str = buf;
-        hex.n = (uint32_t)strlen(buf);
+        hex.n = (uint32_t)w;
     }
     if (parse_bytes(&hex, en->bytes, DF_ENCAP_MAX_LEN, &n) < 0)
         FAIL("encap hex must be 1..%d bytes", DF_ENCAP_MAX_LEN);
@@ -720,6 +824,8 @@ int df_encap_from_json(const struct df_jval *v, struct df_encap *en, struct df_e
         uint64_t off, w = 2, arg = 0;
         int found = 0;
 
+        if (check_keys(f, "encap field", e, "field", "off", "width", "arg", NULL) < 0)
+            return -1;
         if (en->nfields >= DF_ENCAP_MAX_FIELDS)
             FAIL("too many encap fields");
         for (size_t k = 0; k < DF_ARRAY_SIZE(fields); k++)
@@ -983,11 +1089,20 @@ void df_rule_to_json(struct df_jw *w, const struct df_rule_in *r, unsigned user,
     case DF_RT_MASK: w_mask(w, &r->u.m); break;
     case DF_RT_KW: w_kw(w, &r->u.kw); break;
     case DF_RT_HOST: case DF_RT_URL: case DF_RT_SNI: w_info(w, r->type, &r->u.info); break;
-    case DF_RT_COMBO:
-        df_jw_key(w, "conds");
+    case DF_RT_COMBO: {
+        uint8_t maxc = 0;
+        for (unsigned i = 0; i < r->u.combo.ncond; i++)
+            if (r->u.combo.cond[i].clause > maxc)
+                maxc = r->u.combo.cond[i].clause;
+        df_jw_key(w, maxc ? "any" : "conds");
         df_jw_arr(w);
+        for (unsigned br = 0; br <= maxc; br++) {
+        if (maxc)
+            df_jw_arr(w);
         for (unsigned i = 0; i < r->u.combo.ncond; i++) {
             const struct df_cond *c = &r->u.combo.cond[i];
+            if (c->clause != br)
+                continue;
             df_jw_obj(w);
             switch (c->type) {
             case DF_CT_MASK: df_jw_kstr(w, "type", "mask"); w_mask(w, &c->u.m); break;
@@ -1000,8 +1115,12 @@ void df_rule_to_json(struct df_jw *w, const struct df_rule_in *r, unsigned user,
                 df_jw_kbool(w, "not", 1);
             df_jw_obj_end(w);
         }
+        if (maxc)
+            df_jw_arr_end(w);
+        }
         df_jw_arr_end(w);
         break;
+    }
     default: break;
     }
     df_jw_key(w, "action");

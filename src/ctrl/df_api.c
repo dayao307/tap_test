@@ -156,8 +156,12 @@ static int nm_port(void *ctx, const char *name)
 
     for (unsigned i = 0; i < n; i++) {
         const char *p = FIXED(a->sh.port_name[i]);
-        if (p && strcmp(p, name) == 0)
+        if (p && strcmp(p, name) == 0) {
+            /* 只收不发的输入口不能作为输出（配置里没有 tx:true）；测试环境没有端口配置时不检查 */
+            if (i < a->cfg.nports && !a->cfg.ports[i].tx)
+                return -1;
             return (int)i;
+        }
     }
     return -1;
 }
@@ -295,7 +299,6 @@ static void jv_write(struct df_jw *w, const struct df_jval *v, int depth)
         }
         break;
     case DF_JSTR:
-        df_jw_raw(w, "", 0);              /* df_jw_strn 自己不处理逗号 */
         df_jw_strn(w, v->u.str, v->n);
         break;
     case DF_JARR:
@@ -930,7 +933,7 @@ static const struct {
     WS(drop_nombuf), WS(drop_action), WS(drop_nogroup), WS(copies), WS(flows_new),
     WS(flows_expired), WS(flows_full), WS(flows_evicted), WS(kw_scans), WS(kw_hits),
     WS(dyn_binds), WS(info_found), WS(reasm_used), WS(reasm_fail), WS(frag_restored),
-    WS(frag_unknown), WS(nf_records), WS(nf_drops),
+    WS(frag_unknown), WS(nf_records), WS(nf_drops), WS(drop_jumbo), WS(cyc_busy), WS(cyc_total),
 };
 #undef WS
 #define NWS DF_ARRAY_SIZE(ws_fields)
@@ -948,8 +951,17 @@ static void ws_add(const struct df_worker *wk, uint64_t *v, uint64_t *txp)
 
 static void ws_write(struct df_jw *w, const uint64_t *v, const uint64_t *txp, unsigned nports)
 {
-    for (size_t i = 0; i < NWS; i++)
+    uint64_t busy = 0, total = 0;
+
+    for (size_t i = 0; i < NWS; i++) {
         df_jw_kuint(w, ws_fields[i].name, v[i]);
+        if (strcmp(ws_fields[i].name, "cyc_busy") == 0)
+            busy = v[i];
+        else if (strcmp(ws_fields[i].name, "cyc_total") == 0)
+            total = v[i];
+    }
+    /* 启动以来的平均负载（千分比）；实时负载取两次查询的差值计算 */
+    df_jw_kuint(w, "load_permille", total ? busy * 1000 / total : 0);
     df_jw_key(w, "tx_port");
     df_jw_arr(w);
     for (unsigned p = 0; p < nports; p++)

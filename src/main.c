@@ -295,6 +295,29 @@ static int make_pools(struct df_app *a, struct df_err *e)
             DF_WARN("mbuf pool %s: RX rings on socket %u need %" PRIu64 " mbufs, only %u configured "
                     "(mbufs_per_socket)", name, s, need, c->mbufs_per_socket);
     }
+    /* 巨帧会以多段 mbuf 收进来；worker 需要把它拷成单段，准备一个数据区足够大的小池 */
+    {
+        unsigned max_frame = 0;
+        for (unsigned i = 0; i < c->nports; i++)
+            if (c->ports[i].mtu + 26u > max_frame)
+                max_frame = c->ports[i].mtu + 26u;
+        if (max_frame + RTE_PKTMBUF_HEADROOM > c->mbuf_data_room) {
+            unsigned room = ((max_frame + 1023) & ~1023u) + RTE_PKTMBUF_HEADROOM;
+            for (unsigned s = 0; s < NPOOLS; s++) {
+                char name[RTE_MEMPOOL_NAMESIZE];
+                if (!used[s])
+                    continue;
+                snprintf(name, sizeof(name), "df_big_%u", s);
+                a->pool_big[s] = rte_pktmbuf_pool_create(name, 8191, POOL_CACHE,
+                                                         (uint16_t)df_mbuf_priv_size(), (uint16_t)room, (int)s);
+                if (a->pool_big[s] == NULL) {
+                    DF_ERRF(e, "jumbo mbuf pool on socket %u: %s", s, rte_strerror(rte_errno));
+                    return -1;
+                }
+                DF_INFO("mbuf pool %s: 8191 mbufs x %u bytes for frames up to %u bytes", name, room, max_frame);
+            }
+        }
+    }
     return 0;
 }
 
@@ -384,6 +407,7 @@ static int make_workers(struct df_app *a, struct df_err *e)
         wc.socket = (int)s;
         wc.flow_capacity = (uint32_t)cap;
         wc.mp = s < NPOOLS ? a->pool[s] : NULL;
+        wc.mp_big = s < NPOOLS ? a->pool_big[s] : NULL;
         wc.nf_ring_size = c->nf_enabled ? NF_RING_SIZE : 0;
         wc.reasm_bufs = c->reasm_bufs;
         for (unsigned p = 0; p < DF_MAX_PORTS; p++)
@@ -462,7 +486,9 @@ static void teardown(struct df_app *a, int api_up, int ports_up)
     a->sh.qs = NULL;
     for (unsigned s = 0; s < NPOOLS; s++) {
         rte_mempool_free(a->pool[s]);
+        rte_mempool_free(a->pool_big[s]);
         a->pool[s] = NULL;
+        a->pool_big[s] = NULL;
     }
 }
 
@@ -563,6 +589,7 @@ int main(int argc, char **argv)
         free(a);
         return 1;
     }
+    df_log_level = a->cfg.log_level;
     if (o.check) {
         printf("dfwd: config %s OK: %u ports, %u port groups, %u users, rx_mode %s, workers \"%s\"\n",
                o.cfg, a->cfg.nports, a->cfg.ngroups, a->cfg.nusers,

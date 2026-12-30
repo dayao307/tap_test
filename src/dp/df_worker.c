@@ -60,6 +60,7 @@ struct df_worker {
     struct df_shared   *sh;
     struct df_flow_tbl *ft;
     struct rte_mempool *mp;
+    struct rte_mempool *mp_big;
     struct rte_ring    *nf_ring;
     struct rte_ring    *cmd_ring;
     uint16_t            txq[DF_MAX_PORTS];
@@ -128,6 +129,7 @@ struct df_worker *df_worker_create(struct df_shared *sh, const struct df_worker_
     w->socket = c->socket;
     w->sh = sh;
     w->mp = c->mp;
+    w->mp_big = c->mp_big;
     w->tx_fn = c->tx_fn;
     w->tx_ctx = c->tx_ctx;
     w->manual_time = c->manual_time;
@@ -227,6 +229,12 @@ static inline void sc_count(struct df_worker *w, uint32_t ridx, uint32_t len)
     }
     e->pkts++;
     e->bytes += len;
+}
+
+void df_worker_account(struct df_worker *w, uint64_t busy, uint64_t total)
+{
+    w->st.cyc_busy += busy;
+    w->st.cyc_total += total;
 }
 
 void df_worker_stats_flush(struct df_worker *w)
@@ -671,17 +679,28 @@ static const struct df_key5 *frag_fix(struct df_worker *w, struct pctx *p, const
 
 /* ---------------- 主流程 ---------------- */
 
+static int fits(struct rte_mempool *mp, uint32_t len)
+{
+    return mp != NULL && len <= (uint32_t)(rte_pktmbuf_data_room_size(mp) - RTE_PKTMBUF_HEADROOM);
+}
+
+/* 多段报文拷贝成单段（解析、匹配、改写都要求报文连续） */
 static int linearize(struct df_worker *w, struct pctx *p)
 {
     struct rte_mbuf *m = p->m, *n;
+    struct rte_mempool *mp;
 
     if (m->nb_segs == 1)
         return 0;
-    if (w->mp == NULL || rte_pktmbuf_pkt_len(m) > (uint32_t)(rte_pktmbuf_data_room_size(w->mp) - RTE_PKTMBUF_HEADROOM))
+    mp = fits(w->mp, rte_pktmbuf_pkt_len(m)) ? w->mp : fits(w->mp_big, rte_pktmbuf_pkt_len(m)) ? w->mp_big : NULL;
+    if (mp == NULL) {
+        w->st.drop_jumbo++;
         return -1;
-    n = rte_pktmbuf_copy(m, w->mp, 0, UINT32_MAX);
+    }
+    n = rte_pktmbuf_copy(m, mp, 0, UINT32_MAX);
     if (n == NULL || n->nb_segs != 1) {
         rte_pktmbuf_free(n);
+        w->st.drop_nombuf++;
         return -1;
     }
     memcpy(rte_mbuf_to_priv(n), rte_mbuf_to_priv(m), sizeof(struct df_mbuf_priv));
@@ -770,9 +789,13 @@ static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pct
     struct df_shared *sh = w->sh;
     const struct df_key5 *keys[BURST_MAX];
     const struct df_xslot *xs[BURST_MAX];
-    uint32_t sbest[BURST_MAX][DF_MAX_USER];
+    uint32_t sbest[BURST_MAX][DF_MAX_USER];   /* ACL 结果 */
+    uint32_t gen[DF_MAX_USER];
     uint16_t idx[BURST_MAX], ns = 0;
 
+    /* 先取版本号再查表：查表期间规则有变化时，缓存的版本号是旧的，下个报文会重新计算 */
+    for (unsigned u = 0; u < sh->nusers; u++)
+        gen[u] = __atomic_load_n(&sh->u[u].gen, __ATOMIC_ACQUIRE);
     for (uint16_t i = 0; i < n; i++) {
         struct pctx *p = &P[i];
         p->need_static = 0;
@@ -781,7 +804,8 @@ static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pct
         for (unsigned u = 0; u < sh->nusers; u++) {
             if (!sh->u[u].enabled)
                 continue;
-            if (p->f && p->f->gen[p->dir][u] == __atomic_load_n(&sh->u[u].gen, __ATOMIC_ACQUIRE)) {
+            if (p->f && p->f->gen[p->dir][u] == gen[u]) {
+                cand(w, p, p->f->xbest[p->dir][u]);
                 cand(w, p, p->f->best[p->dir][u]);
                 continue;
             }
@@ -795,9 +819,7 @@ static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pct
     if (ns == 0)
         return;
     df_exact_lookup(sh->exact, keys, ns, xs);
-    for (uint16_t j = 0; j < ns; j++)
-        for (unsigned u = 0; u < DF_MAX_USER; u++)
-            sbest[j][u] = xs[j] ? xs[j]->r[u] : 0;
+    memset(sbest, 0, sizeof(sbest[0]) * ns);
 
     for (unsigned u = 0; u < sh->nusers; u++) {
         for (unsigned kind = DF_ACL_N4; kind <= DF_ACL_N6; kind++) {
@@ -832,12 +854,15 @@ static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pct
     for (uint16_t j = 0; j < ns; j++) {
         struct pctx *p = &P[idx[j]];
         for (unsigned u = 0; u < sh->nusers; u++) {
+            uint32_t x = xs[j] ? __atomic_load_n(&xs[j]->r[u], __ATOMIC_ACQUIRE) : 0;
             if (!(p->need_static & (1u << u)))
                 continue;
+            cand(w, p, x);
             cand(w, p, sbest[j][u]);
             if (p->f) {
+                p->f->xbest[p->dir][u] = x;
                 p->f->best[p->dir][u] = sbest[j][u];
-                p->f->gen[p->dir][u] = __atomic_load_n(&sh->u[u].gen, __ATOMIC_ACQUIRE);
+                p->f->gen[p->dir][u] = gen[u];
             }
         }
     }

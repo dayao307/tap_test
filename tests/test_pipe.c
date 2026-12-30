@@ -364,6 +364,79 @@ static void test_combo(void)
     CHECK_EQ(NCAP, 1);
 }
 
+static void test_combo_or_and_strict_json(void)
+{
+    struct pb p;
+    char err[128];
+    struct df_err e;
+    struct df_rule_in r, r2;
+    struct df_jw w;
+    struct df_jdoc *d;
+    const char *j = "{\"id\":41,\"type\":\"combo\",\"prio\":2,\"any\":["
+                    "[{\"type\":\"keyword\",\"pattern\":\"str:ALPHA\"}],"
+                    "[{\"type\":\"keyword\",\"pattern\":\"str:BETA\"},{\"type\":\"mask\",\"dport\":9100}]],"
+                    "\"action\":{\"port\":\"out1\"}}";
+
+    CHECK_EQ(add_rule(0, j, 1), 0);
+    reset_cap();
+    tcp_pkt(&p, IP4(10, 4, 1, 1), IP4(10, 4, 1, 2), 5100, 9200, 0x18, 1, "xxALPHAxx", 0);
+    send_pkt(&p, 0);                          /* 第一个分支 */
+    CHECK(NCAP == 1 && CAP[0].port == 1);
+    tcp_pkt(&p, IP4(10, 4, 1, 3), IP4(10, 4, 1, 2), 5101, 9100, 0x18, 1, "xxBETAxx", 0);
+    send_pkt(&p, 0);                          /* 第二个分支：BETA 且 dport 9100 */
+    CHECK(NCAP == 2 && CAP[1].port == 1);
+    tcp_pkt(&p, IP4(10, 4, 1, 4), IP4(10, 4, 1, 2), 5102, 9200, 0x18, 1, "xxBETAxx", 0);
+    send_pkt(&p, 0);                          /* BETA 但端口不对：两个分支都不成立 */
+    CHECK_EQ(NCAP, 2);
+
+    /* JSON 往返：any 结构保持不变 */
+    d = df_json_parse(j, strlen(j), err, sizeof(err));
+    CHECK(d && df_rule_from_json(df_json_root(d), 0, &NM, &r, &e) == 0);
+    df_json_free(d);
+    df_jw_init(&w);
+    df_rule_to_json(&w, &r, 0, NULL);
+    CHECK(strstr(w.buf, "\"any\":[[") != NULL);
+    d = df_json_parse(w.buf, w.len, err, sizeof(err));
+    /* 序列化时没有名字解析，端口写成了数字下标 */
+    CHECK(d && df_rule_from_json(df_json_root(d), 0, &NM, &r2, &e) == 0);
+    CHECK(d && r2.u.combo.ncond == 3 && r2.u.combo.cond[2].clause == 1 && r2.u.combo.cond[0].clause == 0);
+    df_json_free(d);
+    df_jw_free(&w);
+
+    /* 拼错的字段名要报错，不能把规则悄悄放宽 */
+    CHECK(add_rule(0, "{\"id\":42,\"type\":\"mask\",\"dprot\":80,\"action\":{\"port\":\"out1\"}}", 0) < 0);
+    CHECK(add_rule(0, "{\"id\":43,\"type\":\"mask\",\"dport\":80,\"action\":{\"port\":\"out1\",\"trunc\":64}}", 0) < 0);
+    /* 每个分支都要有肯定的原子条件 */
+    CHECK_EQ(add_rule(0, "{\"id\":44,\"type\":\"combo\",\"any\":[[{\"type\":\"keyword\",\"pattern\":\"str:Q\"}],"
+                         "[{\"type\":\"mask\",\"dport\":1}]],\"action\":{\"port\":\"out1\"}}", 0), 0);
+    CHECK(df_store_commit(ST, 0, &e) < 0);
+    df_store_rollback(ST, 0);
+}
+
+static void test_stats_all_hits(void)
+{
+    struct pb p;
+    uint32_t rx, rm;
+
+    SH.stats_all_hits = 1;
+    CHECK_EQ(add_rule(1, "{\"id\":20,\"type\":\"exact\",\"prio\":5,\"sip\":\"10.11.0.1\",\"dip\":\"10.11.0.2\","
+                         "\"sport\":1,\"dport\":2,\"proto\":6,\"action\":{\"port\":\"out1\"}}", 0), 0);
+    CHECK_EQ(add_rule(1, "{\"id\":21,\"type\":\"mask\",\"prio\":9,\"dip\":\"10.11.0.0/16\","
+                         "\"action\":{\"port\":\"out2\"}}", 1), 0);
+    rx = df_store_ridx(ST, 1, 20);
+    rm = df_store_ridx(ST, 1, 21);
+    reset_cap();
+    for (int i = 0; i < 3; i++) {
+        tcp_pkt(&p, IP4(10, 11, 0, 1), IP4(10, 11, 0, 2), 1, 2, 0x18, (uint32_t)i, "z", 0);
+        send_pkt(&p, 0);
+    }
+    CHECK(NCAP == 3 && CAP[0].port == 1);    /* 生效的是优先级高的精确规则 */
+    df_worker_stats_flush(W);
+    CHECK_EQ(SH.u[1].cnt[df_ridx_local(rx)].pkts, 3);
+    CHECK_EQ(SH.u[1].cnt[df_ridx_local(rm)].pkts, 3);   /* 命中但未生效的规则也计数 */
+    SH.stats_all_hits = 0;
+}
+
 static void test_multi_user(void)
 {
     struct pb p;
@@ -564,12 +637,14 @@ int main(int argc, char **argv)
         {"http_host_url", test_http_host},
         {"sni_split", test_sni_split},
         {"combo", test_combo},
+        {"combo_or_strict_json", test_combo_or_and_strict_json},
         {"multi_user", test_multi_user},
         {"actions_strip_mark_encap", test_actions},
         {"session_dmac_group", test_session_dmac_and_group},
         {"filters", test_filters},
         {"default_and_l2", test_default_and_l2},
         {"isolation", test_isolation},
+        {"stats_all_hits", test_stats_all_hits},
         {"stats", test_stats},
         {"aging_netflow", test_aging_netflow},
     };

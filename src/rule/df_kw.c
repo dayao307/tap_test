@@ -11,7 +11,16 @@
 
 #define NONE32 0xffffffffu
 
-/* ---------------- 内置匹配器：锚点过滤 + 验证 ---------------- */
+/* ---------------- 内置匹配器：锚点过滤 + 验证 ----------------
+ *
+ * 每个模式选一段连续的全掩码字节（最长 4 字节）作锚点，优先选全体模式里出现次数最少的
+ * 4 字节（避免 "www." 这类公共前缀让一个锚点挂上千条模式）。
+ * 扫描时每个位置读 4 字节，先查 2^20 位过滤器（128KB，命中 L2），通过后再查 hash 链并逐字节验证。
+ */
+
+#define FILT_BITS 20
+#define FILT_WORDS (1u << (FILT_BITS - 6))
+
 
 struct ref_ent {
     uint32_t key;
@@ -21,11 +30,11 @@ struct ref_ent {
 };
 
 struct ref_tbl {
-    uint32_t        mask;      /* 桶数 - 1 */
+    uint32_t        shift;     /* 桶号 = hash >> shift */
     uint32_t       *head;
     struct ref_ent *ent;
     uint32_t        n;
-    uint64_t        filter[1024];   /* 65536 位 */
+    uint64_t       *filter;    /* FILT_WORDS 个 64 位字 */
 };
 
 struct ref_buf {
@@ -50,15 +59,24 @@ struct df_kw_db {
 #endif
 };
 
+static const uint32_t key_mask[5] = {0, 0xffu, 0xffffu, 0xffffffu, 0xffffffffu};
+
+/* 小端读取 l 字节（l 为 1..4） */
 static inline uint32_t load_key(const uint8_t *p, unsigned l)
 {
     uint32_t k = 0;
-    memcpy(&k, p, l);
+    switch (l) {
+    case 4: memcpy(&k, p, 4); break;
+    case 3: k = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16; break;
+    case 2: k = (uint32_t)p[0] | (uint32_t)p[1] << 8; break;
+    default: k = p[0]; break;
+    }
     return k;
 }
 
 static inline uint32_t key_hash(uint32_t k) { return k * 0x9E3779B1u; }
-static inline uint32_t key_filt(uint32_t k) { return (k * 0x85EBCA6Bu) >> 16; }
+static inline uint32_t key_filt(uint32_t k) { return (k * 0x85EBCA6Bu) >> (32 - FILT_BITS); }
+
 
 int df_kw_hs_available(void)
 {
@@ -125,90 +143,153 @@ static void ref_free(struct ref_buf *rb)
     for (int l = 0; l < 4; l++) {
         free(rb->tbl[l].head);
         free(rb->tbl[l].ent);
+        free(rb->tbl[l].filter);
     }
     free(rb->unanch);
+}
+
+/* 统计 4 字节候选锚点在全体模式里出现的次数（开放寻址计数表） */
+struct cnt_tab {
+    uint32_t *key;
+    uint32_t *cnt;
+    uint8_t  *used;
+    uint32_t  mask;
+};
+
+static uint32_t *cnt_slot(struct cnt_tab *c, uint32_t k)
+{
+    for (uint32_t i = key_hash(k) & c->mask;; i = (i + 1) & c->mask) {
+        if (!c->used[i]) {
+            c->used[i] = 1;
+            c->key[i] = k;
+            c->cnt[i] = 0;
+            return &c->cnt[i];
+        }
+        if (c->key[i] == k)
+            return &c->cnt[i];
+    }
 }
 
 static int ref_build(struct df_kw_db *db, unsigned buf)
 {
     struct ref_buf *rb = &db->ref[buf];
-    uint32_t cnt[4] = {0};
-    uint32_t *apat = malloc(sizeof(uint32_t) * db->npat * 2 + 8);
-    uint32_t na = 0;
+    uint32_t cnt[4] = {0}, nwin = 0, cap = 16;
+    uint32_t *alen = malloc(sizeof(uint32_t) * (db->npat + 1));
+    uint16_t *aoff = malloc(sizeof(uint16_t) * (db->npat + 1));
+    struct cnt_tab ct = {0};
+    int rc = -1;
 
-    if (apat == NULL)
-        return -1;
     memset(rb, 0, sizeof(*rb));
-    /* 第一遍：为每个模式选锚点（最长的连续全掩码字节段，最长 4） */
+    if (alen == NULL || aoff == NULL)
+        goto out;
+    /* 第一遍：统计所有 4 字节候选窗口 */
+    for (uint32_t i = 0; i < db->npat; i++)
+        if (db->pats[i].base == buf)
+            nwin += db->pats[i].len;
+    while (cap < nwin * 2 + 16)
+        cap <<= 1;
+    ct.key = malloc(sizeof(uint32_t) * cap);
+    ct.cnt = malloc(sizeof(uint32_t) * cap);
+    ct.used = calloc(cap, 1);
+    ct.mask = cap - 1;
+    if (!ct.key || !ct.cnt || !ct.used)
+        goto out;
+    for (uint32_t i = 0; i < db->npat; i++) {
+        const struct df_kw_pat *p = &db->pats[i];
+        if (p->base != buf)
+            continue;
+        for (unsigned j = 0; j + 4 <= p->len; j++)
+            if ((p->mask[j] & p->mask[j + 1] & p->mask[j + 2] & p->mask[j + 3]) == 0xff)
+                (*cnt_slot(&ct, load_key(p->val + j, 4)))++;
+    }
+    /* 第二遍：每个模式选出现次数最少的 4 字节锚点；没有 4 字节的退回最长的短锚点 */
     for (uint32_t i = 0; i < db->npat; i++) {
         const struct df_kw_pat *p = &db->pats[i];
         unsigned best = 0, boff = 0, run = 0;
+        uint32_t bcnt = UINT32_MAX;
 
+        alen[i] = 0;
         if (p->base != buf)
             continue;
-        for (unsigned j = 0; j < p->len; j++) {
-            run = p->mask[j] == 0xff ? run + 1 : 0;
-            if (run > best && best < 4) {
-                best = run > 4 ? 4 : run;
-                boff = j + 1 - best;
+        for (unsigned j = 0; j + 4 <= p->len; j++)
+            if ((p->mask[j] & p->mask[j + 1] & p->mask[j + 2] & p->mask[j + 3]) == 0xff) {
+                uint32_t c = *cnt_slot(&ct, load_key(p->val + j, 4));
+                if (c < bcnt) {
+                    bcnt = c;
+                    best = 4;
+                    boff = j;
+                }
+            }
+        if (best == 0) {
+            for (unsigned j = 0; j < p->len; j++) {
+                run = p->mask[j] == 0xff ? run + 1 : 0;
+                if (run > best) {
+                    best = run;
+                    boff = j + 1 - run;
+                }
             }
         }
-        if (best == 0) {
-            apat[na++] = i | 0x80000000u;
-            continue;
-        }
-        apat[na++] = i | ((best - 1) << 28);
-        apat[na++] = boff;
-        cnt[best - 1]++;
+        alen[i] = best ? best : 0xff;
+        aoff[i] = (uint16_t)boff;
+        if (best)
+            cnt[best - 1]++;
     }
     for (int l = 0; l < 4; l++) {
         struct ref_tbl *t = &rb->tbl[l];
-        uint32_t nb = 16;
+        uint32_t nb = 16, bits = 4;
 
         if (cnt[l] == 0)
             continue;
-        while (nb < cnt[l] * 2)
+        while (nb < cnt[l] * 2) {
             nb <<= 1;
-        t->mask = nb - 1;
+            bits++;
+        }
+        t->shift = 32 - bits;
         t->head = malloc(sizeof(uint32_t) * nb);
         t->ent = malloc(sizeof(struct ref_ent) * cnt[l]);
-        if (t->head == NULL || t->ent == NULL) {
-            free(apat);
-            return -1;
-        }
+        t->filter = calloc(FILT_WORDS, sizeof(uint64_t));
+        if (t->head == NULL || t->ent == NULL || t->filter == NULL)
+            goto out;
         memset(t->head, 0xff, sizeof(uint32_t) * nb);
         rb->has |= (uint8_t)(1u << l);
     }
     rb->unanch = malloc(sizeof(uint32_t) * (db->npat + 1));
-    if (rb->unanch == NULL) {
-        free(apat);
-        return -1;
-    }
-    for (uint32_t a = 0; a < na;) {
-        uint32_t v = apat[a++];
-        if (v & 0x80000000u) {
-            rb->unanch[rb->nunanch++] = v & 0x0fffffffu;
+    if (rb->unanch == NULL)
+        goto out;
+    for (uint32_t i = 0; i < db->npat; i++) {
+        const struct df_kw_pat *p = &db->pats[i];
+        struct ref_tbl *t;
+        struct ref_ent *e;
+        uint32_t key, f, bkt;
+        unsigned l;
+
+        if (p->base != buf)
+            continue;
+        if (alen[i] == 0xff) {
+            rb->unanch[rb->nunanch++] = i;
             continue;
         }
-        {
-            unsigned l = (v >> 28) & 3;
-            uint32_t pi = v & 0x0fffffffu, aoff = apat[a++];
-            struct ref_tbl *t = &rb->tbl[l];
-            const struct df_kw_pat *p = &db->pats[pi];
-            uint32_t key = load_key(p->val + aoff, l + 1);
-            uint32_t b = key_hash(key) & t->mask, f = key_filt(key);
-            struct ref_ent *e = &t->ent[t->n];
-
-            e->key = key;
-            e->pat = pi;
-            e->aoff = (uint16_t)aoff;
-            e->next = t->head[b];
-            t->head[b] = t->n++;
-            t->filter[f >> 6] |= 1ull << (f & 63);
-        }
+        l = alen[i];
+        t = &rb->tbl[l - 1];
+        key = load_key(p->val + aoff[i], l);
+        f = key_filt(key);
+        bkt = key_hash(key) >> t->shift;
+        e = &t->ent[t->n];
+        e->key = key;
+        e->pat = i;
+        e->aoff = aoff[i];
+        e->next = t->head[bkt];
+        t->head[bkt] = t->n++;
+        t->filter[f >> 6] |= 1ull << (f & 63);
     }
-    free(apat);
-    return 0;
+    rc = 0;
+out:
+    free(alen);
+    free(aoff);
+    free(ct.key);
+    free(ct.cnt);
+    free(ct.used);
+    return rc;
 }
 
 struct seen {
@@ -216,7 +297,7 @@ struct seen {
     uint32_t id[64];
 };
 
-static int seen_add(struct seen *s, uint32_t id)
+static inline int seen_add(struct seen *s, uint32_t id)
 {
     for (uint32_t i = 0; i < s->n; i++)
         if (s->id[i] == id)
@@ -226,6 +307,22 @@ static int seen_add(struct seen *s, uint32_t id)
     return 1;
 }
 
+/* 命中过滤器后的慢路径：查 hash 链并验证 */
+static int probe(const struct df_kw_db *db, const struct ref_tbl *t, uint32_t key, const uint8_t *d,
+                 uint32_t len, uint32_t j, struct seen *seen, df_kw_hit_fn fn, void *ctx)
+{
+    for (uint32_t e = t->head[key_hash(key) >> t->shift]; e != NONE32; e = t->ent[e].next) {
+        const struct df_kw_pat *p;
+        if (t->ent[e].key != key)
+            continue;
+        p = &db->pats[t->ent[e].pat];
+        if (verify(p, d, len, (int64_t)j - t->ent[e].aoff) && seen_add(seen, p->id) &&
+            fn(p->id, p->opaque, ctx))
+            return 1;
+    }
+    return 0;
+}
+
 static int ref_scan(const struct df_kw_db *db, unsigned buf, const uint8_t *d, uint32_t len,
                     df_kw_hit_fn fn, void *ctx)
 {
@@ -233,26 +330,31 @@ static int ref_scan(const struct df_kw_db *db, unsigned buf, const uint8_t *d, u
     struct seen seen;
 
     seen.n = 0;
-    for (uint32_t j = 0; j < len; j++) {
-        for (unsigned l = 0; l < 4; l++) {
-            const struct ref_tbl *t = &rb->tbl[l];
+    /* 常见情况：4 字节锚点，紧凑循环（试过 8 字节读拆 4 个 key、两级过滤器，都更慢） */
+    if (rb->has & 8) {
+        const struct ref_tbl *t = &rb->tbl[3];
+        const uint64_t *filter = t->filter;
+        for (uint32_t j = 0; j + 4 <= len; j++) {
             uint32_t key, f;
-
-            if (!(rb->has & (1u << l)) || j + l + 1 > len)
-                continue;
-            key = load_key(d + j, l + 1);
+            memcpy(&key, d + j, 4);
             f = key_filt(key);
+            if (DF_LIKELY(!(filter[f >> 6] & (1ull << (f & 63)))))
+                continue;
+            if (probe(db, t, key, d, len, j, &seen, fn, ctx))
+                return 1;
+        }
+    }
+    for (unsigned l = 1; l <= 3; l++) {
+        const struct ref_tbl *t = &rb->tbl[l - 1];
+        if (!(rb->has & (1u << (l - 1))))
+            continue;
+        for (uint32_t j = 0; j + l <= len; j++) {
+            uint32_t key = j + 4 <= len ? load_key(d + j, 4) & key_mask[l] : load_key(d + j, l);
+            uint32_t f = key_filt(key);
             if (!(t->filter[f >> 6] & (1ull << (f & 63))))
                 continue;
-            for (uint32_t e = t->head[key_hash(key) & t->mask]; e != NONE32; e = t->ent[e].next) {
-                const struct df_kw_pat *p;
-                if (t->ent[e].key != key)
-                    continue;
-                p = &db->pats[t->ent[e].pat];
-                if (verify(p, d, len, (int64_t)j - t->ent[e].aoff) && seen_add(&seen, p->id) &&
-                    fn(p->id, p->opaque, ctx))
-                    return 1;
-            }
+            if (probe(db, t, key, d, len, j, &seen, fn, ctx))
+                return 1;
         }
     }
     for (uint32_t u = 0; u < rb->nunanch; u++) {
@@ -263,8 +365,8 @@ static int ref_scan(const struct df_kw_db *db, unsigned buf, const uint8_t *d, u
             lo = hi = p->off_lo;
         else if (p->mode == DF_KM_WINDOW)
             lo = p->off_lo, hi = p->off_hi;
-        for (uint32_t s = lo; s <= hi && s + p->len <= len; s++)
-            if (verify(p, d, len, s)) {
+        for (uint32_t st = lo; st <= hi && st + p->len <= len; st++)
+            if (verify(p, d, len, st)) {
                 if (seen_add(&seen, p->id) && fn(p->id, p->opaque, ctx))
                     return 1;
                 break;

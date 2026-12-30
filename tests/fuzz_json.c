@@ -39,7 +39,6 @@ static int emit(struct df_jw *w, const struct df_jval *v, int depth)
         if (memchr(v->u.str, '\0', v->n) == NULL) {
             df_jw_str(w, v->u.str);
         } else {
-            df_jw_raw(w, "", 0);          /* df_jw_strn 不处理逗号，先补一个空值分隔 */
             df_jw_strn(w, v->u.str, v->n);
         }
         break;

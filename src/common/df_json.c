@@ -460,10 +460,13 @@ void df_jw_free(struct df_jw *w) { free(w->buf); memset(w, 0, sizeof(*w)); }
 
 static void jw_open(struct df_jw *w, const char *c)
 {
+    if (w->depth >= 63) {   /* 超过可跟踪的深度：标记失败，避免生成非法 JSON */
+        w->oom = 1;
+        return;
+    }
     jw_val_sep(w);
     jw_put(w, c, 1);
-    if (w->depth < 63)
-        w->depth++;
+    w->depth++;
     w->need_comma[w->depth] = 0;
 }
 
@@ -479,7 +482,7 @@ void df_jw_obj_end(struct df_jw *w) { jw_close(w, "}"); }
 void df_jw_arr(struct df_jw *w) { jw_open(w, "["); }
 void df_jw_arr_end(struct df_jw *w) { jw_close(w, "]"); }
 
-void df_jw_strn(struct df_jw *w, const char *s, size_t n)
+static void jw_str_raw(struct df_jw *w, const char *s, size_t n)
 {
     static const char hex[] = "0123456789abcdef";
 
@@ -505,7 +508,7 @@ void df_jw_key(struct df_jw *w, const char *k)
 {
     w->need_comma[0] = 0;
     jw_val_sep(w);
-    df_jw_strn(w, k, strlen(k));
+    jw_str_raw(w, k, strlen(k));
     jw_put(w, ":", 1);
     w->need_comma[0] = 1;
 }
@@ -516,7 +519,13 @@ void df_jw_str(struct df_jw *w, const char *s)
     if (s == NULL)
         jw_put(w, "null", 4);
     else
-        df_jw_strn(w, s, strlen(s));
+        jw_str_raw(w, s, strlen(s));
+}
+
+void df_jw_strn(struct df_jw *w, const char *s, size_t n)
+{
+    jw_val_sep(w);
+    jw_str_raw(w, s, n);
 }
 
 void df_jw_int(struct df_jw *w, int64_t v)
