@@ -54,7 +54,8 @@ struct df_kw_db {
     unsigned          nthreads;
     struct ref_buf    ref[DF_KW_NBUF];
 #ifdef DF_HAVE_HYPERSCAN
-    hs_database_t    *hs[DF_KW_NBUF];
+    hs_database_t    *hs[DF_KW_NBUF];     /* 带部分掩码的模式：正则 + 偏移扩展参数 */
+    hs_database_t    *lit[DF_KW_NBUF];    /* 全掩码模式：字面量接口，编译快；偏移在回调里检查 */
     hs_scratch_t    **scratch;
 #endif
 };
@@ -432,26 +433,54 @@ int df_kw_to_regex(const struct df_kw_pat *p, char *out, int outlen)
 }
 
 #ifdef DF_HAVE_HYPERSCAN
+static int is_literal(const struct df_kw_pat *p)
+{
+    for (unsigned i = 0; i < p->len; i++)
+        if (p->mask[i] != 0xff)
+            return 0;
+    return 1;
+}
+
+static void hs_err(struct df_err *e, const struct df_kw_db *db, const unsigned *ids,
+                   hs_compile_error_t *cerr)
+{
+    DF_ERRF(e, "hyperscan compile failed (pattern %u): %s",
+            cerr && cerr->expression >= 0 ? db->pats[ids[cerr->expression]].id : 0,
+            cerr ? cerr->message : "unknown");
+    hs_free_compile_error(cerr);
+}
+
 static int hs_build_buf(struct df_kw_db *db, unsigned buf, struct df_err *e)
 {
-    uint32_t n = 0, k = 0;
+    uint32_t nre = 0, nlit = 0, kr = 0, kl = 0;
     char **expr = NULL;
-    unsigned *flags = NULL, *ids = NULL;
+    const char **lexpr = NULL;
+    size_t *llen = NULL;
+    unsigned *flags = NULL, *ids = NULL, *lflags = NULL, *lids = NULL;
     hs_expr_ext_t *ext = NULL;
     const hs_expr_ext_t **extp = NULL;
     hs_compile_error_t *cerr = NULL;
     int rc = -1;
 
     for (uint32_t i = 0; i < db->npat; i++)
-        n += db->pats[i].base == buf;
-    if (n == 0)
+        if (db->pats[i].base == buf) {
+            if (is_literal(&db->pats[i]))
+                nlit++;
+            else
+                nre++;
+        }
+    if (nre + nlit == 0)
         return 0;
-    expr = calloc(n, sizeof(*expr));
-    flags = calloc(n, sizeof(*flags));
-    ids = calloc(n, sizeof(*ids));
-    ext = calloc(n, sizeof(*ext));
-    extp = calloc(n, sizeof(*extp));
-    if (!expr || !flags || !ids || !ext || !extp) {
+    expr = calloc(nre + 1, sizeof(*expr));
+    flags = calloc(nre + 1, sizeof(*flags));
+    ids = calloc(nre + 1, sizeof(*ids));
+    ext = calloc(nre + 1, sizeof(*ext));
+    extp = calloc(nre + 1, sizeof(*extp));
+    lexpr = calloc(nlit + 1, sizeof(*lexpr));
+    llen = calloc(nlit + 1, sizeof(*llen));
+    lflags = calloc(nlit + 1, sizeof(*lflags));
+    lids = calloc(nlit + 1, sizeof(*lids));
+    if (!expr || !flags || !ids || !ext || !extp || !lexpr || !llen || !lflags || !lids) {
         DF_ERRF(e, "out of memory");
         goto out;
     }
@@ -461,45 +490,60 @@ static int hs_build_buf(struct df_kw_db *db, unsigned buf, struct df_err *e)
 
         if (p->base != buf)
             continue;
+        if (is_literal(p)) {
+            lexpr[kl] = (const char *)p->val;
+            llen[kl] = p->len;
+            /* 有偏移约束的不能用 SINGLEMATCH：第一次出现在错误位置时会吞掉后面正确位置的命中 */
+            lflags[kl] = p->mode == DF_KM_ANY ? HS_FLAG_SINGLEMATCH : 0;
+            lids[kl] = i;
+            kl++;
+            continue;
+        }
         need = df_kw_to_regex(p, NULL, 0) + 1;
-        expr[k] = malloc((size_t)need);
-        if (expr[k] == NULL) {
+        expr[kr] = malloc((size_t)need);
+        if (expr[kr] == NULL) {
             DF_ERRF(e, "out of memory");
             goto out;
         }
-        df_kw_to_regex(p, expr[k], need);
-        flags[k] = HS_FLAG_DOTALL | HS_FLAG_SINGLEMATCH;
-        ids[k] = i;   /* Hyperscan 里用模式下标，回调时再映射回 id/opaque */
+        df_kw_to_regex(p, expr[kr], need);
+        flags[kr] = HS_FLAG_DOTALL | HS_FLAG_SINGLEMATCH;
+        ids[kr] = i;   /* Hyperscan 里用模式下标，回调时再映射回 id/opaque */
         if (p->mode == DF_KM_FIXED) {
-            ext[k].flags = HS_EXT_FLAG_MIN_OFFSET | HS_EXT_FLAG_MAX_OFFSET;
-            ext[k].min_offset = ext[k].max_offset = (unsigned long long)p->off_lo + p->len;
-            extp[k] = &ext[k];
+            ext[kr].flags = HS_EXT_FLAG_MIN_OFFSET | HS_EXT_FLAG_MAX_OFFSET;
+            ext[kr].min_offset = ext[kr].max_offset = (unsigned long long)p->off_lo + p->len;
+            extp[kr] = &ext[kr];
         } else if (p->mode == DF_KM_WINDOW) {
-            ext[k].flags = HS_EXT_FLAG_MIN_OFFSET | HS_EXT_FLAG_MAX_OFFSET;
-            ext[k].min_offset = (unsigned long long)p->off_lo + p->len;
-            ext[k].max_offset = (unsigned long long)p->off_hi + p->len;
-            extp[k] = &ext[k];
+            ext[kr].flags = HS_EXT_FLAG_MIN_OFFSET | HS_EXT_FLAG_MAX_OFFSET;
+            ext[kr].min_offset = (unsigned long long)p->off_lo + p->len;
+            ext[kr].max_offset = (unsigned long long)p->off_hi + p->len;
+            extp[kr] = &ext[kr];
         }
-        k++;
+        kr++;
     }
-    if (hs_compile_ext_multi((const char *const *)expr, flags, ids, extp, n, HS_MODE_BLOCK,
-                             NULL, &db->hs[buf], &cerr) != HS_SUCCESS) {
-        DF_ERRF(e, "hyperscan compile failed (pattern %u): %s",
-                cerr && cerr->expression >= 0 ? db->pats[ids[cerr->expression]].id : 0,
-                cerr ? cerr->message : "unknown");
-        hs_free_compile_error(cerr);
+    if (nre && hs_compile_ext_multi((const char *const *)expr, flags, ids, extp, nre, HS_MODE_BLOCK,
+                                    NULL, &db->hs[buf], &cerr) != HS_SUCCESS) {
+        hs_err(e, db, ids, cerr);
+        goto out;
+    }
+    if (nlit && hs_compile_lit_multi(lexpr, lflags, lids, llen, nlit, HS_MODE_BLOCK, NULL,
+                                     &db->lit[buf], &cerr) != HS_SUCCESS) {
+        hs_err(e, db, lids, cerr);
         goto out;
     }
     rc = 0;
 out:
     if (expr)
-        for (uint32_t i = 0; i < n; i++)
+        for (uint32_t i = 0; i < nre; i++)
             free(expr[i]);
     free(expr);
     free(flags);
     free(ids);
     free(ext);
     free(extp);
+    free(lexpr);
+    free(llen);
+    free(lflags);
+    free(lids);
     return rc;
 }
 
@@ -507,6 +551,7 @@ struct hs_ctx {
     const struct df_kw_db *db;
     df_kw_hit_fn fn;
     void *ctx;
+    struct seen seen;
 };
 
 static int hs_on_match(unsigned id, unsigned long long from, unsigned long long to,
@@ -515,6 +560,23 @@ static int hs_on_match(unsigned id, unsigned long long from, unsigned long long 
     struct hs_ctx *hc = c;
     const struct df_kw_pat *p = &hc->db->pats[id];
     (void)from; (void)to; (void)fl;
+    return hc->fn(p->id, p->opaque, hc->ctx);
+}
+
+/* 字面量库的回调：检查偏移约束并去重 */
+static int hs_on_lit(unsigned id, unsigned long long from, unsigned long long to,
+                     unsigned fl, void *c)
+{
+    struct hs_ctx *hc = c;
+    const struct df_kw_pat *p = &hc->db->pats[id];
+    (void)from; (void)fl;
+    if (p->mode != DF_KM_ANY) {
+        unsigned long long start = to - p->len;
+        if (p->mode == DF_KM_FIXED ? start != p->off_lo : (start < p->off_lo || start > p->off_hi))
+            return 0;
+    }
+    if (!seen_add(&hc->seen, p->id))
+        return 0;
     return hc->fn(p->id, p->opaque, hc->ctx);
 }
 #endif
@@ -601,7 +663,8 @@ struct df_kw_db *df_kw_build(const struct df_kw_pat *pats, uint32_t n, unsigned 
             return NULL;
         }
         for (unsigned b = 0; b < DF_KW_NBUF; b++)
-            if (db->hs[b] && hs_alloc_scratch(db->hs[b], &proto) != HS_SUCCESS) {
+            if ((db->hs[b] && hs_alloc_scratch(db->hs[b], &proto) != HS_SUCCESS) ||
+                (db->lit[b] && hs_alloc_scratch(db->lit[b], &proto) != HS_SUCCESS)) {
                 DF_ERRF(e, "hyperscan scratch allocation failed");
                 hs_free_scratch(proto);
                 df_kw_free(db);
@@ -627,8 +690,10 @@ void df_kw_free(struct df_kw_db *db)
     for (unsigned b = 0; b < DF_KW_NBUF; b++)
         ref_free(&db->ref[b]);
 #ifdef DF_HAVE_HYPERSCAN
-    for (unsigned b = 0; b < DF_KW_NBUF; b++)
+    for (unsigned b = 0; b < DF_KW_NBUF; b++) {
         hs_free_database(db->hs[b]);
+        hs_free_database(db->lit[b]);
+    }
     if (db->scratch)
         for (unsigned t = 0; t < db->nthreads; t++)
             hs_free_scratch(db->scratch[t]);
@@ -648,12 +713,19 @@ int df_kw_scan(const struct df_kw_db *db, unsigned thread, unsigned buf,
         len = db->limit[buf];
 #ifdef DF_HAVE_HYPERSCAN
     if (db->engine == DF_KWE_HYPERSCAN) {
-        struct hs_ctx hc = {db, fn, ctx};
-        hs_error_t r;
+        struct hs_ctx hc;
+        hs_error_t r = HS_SUCCESS;
 
         if (thread >= db->nthreads)
             return -1;
-        r = hs_scan(db->hs[buf], (const char *)data, len, 0, db->scratch[thread], hs_on_match, &hc);
+        hc.db = db;
+        hc.fn = fn;
+        hc.ctx = ctx;
+        hc.seen.n = 0;
+        if (db->lit[buf])
+            r = hs_scan(db->lit[buf], (const char *)data, len, 0, db->scratch[thread], hs_on_lit, &hc);
+        if (r == HS_SUCCESS && db->hs[buf])
+            r = hs_scan(db->hs[buf], (const char *)data, len, 0, db->scratch[thread], hs_on_match, &hc);
         return r == HS_SUCCESS ? 0 : (r == HS_SCAN_TERMINATED ? 1 : -1);
     }
 #endif

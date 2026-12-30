@@ -82,6 +82,22 @@ jobs:
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure --timeout 600
 
+      - name: Backtrace of crashed tests
+        if: failure()
+        run: |
+          sudo apt-get install -y -q --no-install-recommends gdb > /dev/null
+          for t in $(sed -n 's/^.*- \(test_[a-z_]*\) (SEGFAULT).*$/\1/p' build/Testing/Temporary/LastTest.log | sort -u); do
+            echo "== $t"
+            gdb -q -batch -ex run -ex bt -ex 'info registers pc' "build/$t" 2>&1 | tail -40
+          done
+          grep -h "SEGFAULT\|Child aborted" build/Testing/Temporary/LastTest.log || true
+          for t in build/test_*; do
+            [ -x "$t" ] || continue
+            if ! "$t" > /dev/null 2>&1; then
+              echo "== gdb $t"; gdb -q -batch -ex run -ex bt "$t" 2>&1 | tail -30
+            fi
+          done
+
       - name: Check example configuration
         run: |
           if [ ! -x build/dfwd ]; then echo "dfwd not built, skipped"; exit 0; fi
