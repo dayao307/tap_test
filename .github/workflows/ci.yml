@@ -269,6 +269,13 @@ jobs:
           fi
           exit "$rc"
 
+      - name: Control-plane CLI session (all dfctl commands against a live dfwd)
+        run: |
+          rc=0
+          bash tests/e2e/dfctl_session.sh build || rc=$?
+          if [ "$rc" = 77 ]; then echo "::notice title=dfctl::skipped (dfwd or dfctl not built)"; exit 0; fi
+          exit $rc
+
       - name: Upload e2e work directory
         if: always()
         uses: actions/upload-artifact@v4
