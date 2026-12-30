@@ -928,13 +928,10 @@ static int rebuild(struct df_store *s, unsigned u, int full, uint32_t what, stru
             nrt->acl_mask[u] &= (uint8_t)~(1u << k);
     }
     if (what & D_KW) {
-        /* 先单独编译该用户的模式：错误归属清楚，且不受其他用户影响 */
-        struct df_kw_db *chk = build_kw(s, (int)u, u, full, 1, NULL, e);
-        if (BAD(chk)) {
-            fail = 1;
-            goto out;
-        }
-        df_kw_free(chk);
+        /*
+         * 所有用户的关键字合并成一个库（每个报文只扫描一遍）。其他用户的模式都是之前编译通过的，
+         * 编译失败时 build_kw 会报出出错的规则号；失败时旧库继续生效，其他用户不受影响。
+         */
         nrt->kw = build_kw(s, -1, u, full, s->cfg.nworkers, &nrt->kw_users, e);
         if (BAD(nrt->kw)) {
             nrt->kw = old->kw;
