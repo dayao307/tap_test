@@ -19,7 +19,9 @@ struct df_journal;
 struct rte_mempool;
 struct rte_ring;
 
-#define DF_VERSION "0.2.0"
+#ifndef DF_VERSION
+#define DF_VERSION "0.3.0"   /* 正常由 CMake 按 project(VERSION) 定义 */
+#endif
 
 enum df_rx_mode { DF_RX_DIRECT = 0, DF_RX_DISPATCH = 1 };
 enum df_disp_hash { DF_DH_5TUPLE = 0, DF_DH_2TUPLE = 1 };
@@ -88,6 +90,7 @@ struct df_config {
     struct df_store_limits lim;     /* 每个用户 */
     int      kw_engine;             /* DF_KWE_* */
     size_t   acl_max_size;
+    uint32_t acl_chunk;             /* "acl_chunk_rules"：带掩码规则 ACL 分块的规则数，0 表示自动 */
 
     char     mgmt_listen[64];
     char     admin_token[128];      /* "admin_token"，或 "admin_token_env" 指定的环境变量 */

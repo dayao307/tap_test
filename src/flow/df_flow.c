@@ -33,6 +33,9 @@ struct df_flow_tbl {
 _Static_assert(sizeof(struct df_fkey) == 40, "flow key must be 40 bytes");
 _Static_assert(sizeof(struct df_flow) % 64 == 0, "flow entry must be cache-line sized");
 _Static_assert(offsetof(struct df_flow, gen) == 64, "hot fields must stay in the first cache lines");
+_Static_assert(offsetof(struct df_flow, xgen) == 128 && offsetof(struct df_flow, dyn) == 192,
+               "per-packet fields must stay in cache lines 0-3");
+_Static_assert(sizeof(struct df_flow) == 384, "flow entry is 6 cache lines");
 
 int df_fkey_make(struct df_fkey *fk, const struct df_key5 *k)
 {
@@ -148,13 +151,14 @@ void df_flow_lookup_bulk(struct df_flow_tbl *t, const struct df_fkey **keys, uns
                          int32_t *idx)
 {
     rte_hash_lookup_bulk(t->h, (const void **)keys, n, idx);
-    /* 每个报文都要访问表项的前 3 个缓存行，先全部预取，后面逐包处理时就不用等内存 */
+    /* 每个报文都要访问表项的前 4 个缓存行，先全部预取，后面逐包处理时就不用等内存 */
     for (unsigned i = 0; i < n; i++)
         if (idx[i] >= 0) {
             const char *f = (const char *)&t->f[idx[i]];
             rte_prefetch0(f);
             rte_prefetch0(f + 64);
             rte_prefetch0(f + 128);
+            rte_prefetch0(f + 192);
         }
 }
 

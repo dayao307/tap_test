@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(tap LANGUAGES C)
+project(tap VERSION 0.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -15,6 +15,7 @@ option(DF_NATIVE "Optimize for the build machine (-march=native)" OFF)
 set(DF_MARCH "" CACHE STRING "Explicit -march value, e.g. icelake-server, sapphirerapids, armv8.2-a+crc")
 
 add_compile_options(-Wall -Wextra -Wshadow -Wpointer-arith -Werror)
+add_compile_definitions(DF_VERSION="${PROJECT_VERSION}")
 
 if(DF_MARCH)
   add_compile_options(-march=${DF_MARCH})
@@ -130,7 +131,7 @@ if(DPDK_FOUND)
 
   # 管理面：REST 接口、持久化日志
   set(API_SRC)
-  df_add_if_exists(API_SRC src/ctrl/df_api.c src/ctrl/df_journal.c)
+  df_add_if_exists(API_SRC src/ctrl/df_api.c src/ctrl/df_journal.c src/ctrl/df_trace.c)
   if(API_SRC)
     add_library(df_api STATIC ${API_SRC})
     target_link_libraries(df_api PUBLIC df_dp)
@@ -139,6 +140,8 @@ if(DPDK_FOUND)
   df_test(test_dp   tests/test_dp.c   df_dp)
   df_test(test_pipe tests/test_pipe.c df_dp)
   df_test(test_nf   tests/test_nf.c   df_dp)
+  df_test(test_store tests/test_store.c df_dp)
+  df_test(test_prio  tests/test_prio.c  df_dp)
   df_exe(dfbench tools/dfbench.c df_dp)
   if(TARGET df_api)
     df_test(test_api tests/test_api.c df_api)

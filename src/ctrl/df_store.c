@@ -23,15 +23,22 @@
 #define ID_EMPTY 0u
 #define ID_TOMB  0xffffffffu
 
+/* rec.flags */
+#define REC_COUNTED  0x01   /* 计入 count[type]（每个 rule_id 只计一次） */
+#define REC_REPL_NEW 0x02   /* 暂存替换的新版本（state ADD），link 指向旧版本 */
+#define REC_REPL_OLD 0x04   /* 被暂存替换的旧版本（state DEL，仍在生效），link 指向新版本 */
+
 struct rec {
     uint32_t rule_id;
     uint32_t prio;
     uint32_t parent;        /* 原子：所属组合规则的下标 */
+    uint32_t link;          /* 暂存替换：新旧版本互相指向（下标），0 表示没有 */
     uint16_t action;
     uint8_t  type;
     uint8_t  state;
     uint8_t  atom_type;     /* 原子：DF_CT_KW/HOST/SNI/URL */
-    uint8_t  pad[3];
+    uint8_t  flags;         /* REC_* */
+    uint8_t  pad[2];
     union {
         struct df_exact_spec x;
         void *spec;         /* MASK/KW/INFO/COMBO 规格；原子指向父规则里的条件 */
@@ -172,8 +179,16 @@ struct df_store *df_store_create(struct df_shared *sh, const struct df_store_cfg
         struct cuser *cu = &s->u[u];
         struct df_user_sh *us = &sh->u[u];
 
-        cu->max = l->exact4 + l->exact6 + l->mask + l->kw + l->host + l->url + l->sni +
-                  l->combo * (DF_COMBO_MAX_COND + 1) + 16;
+        {
+            /*
+             * 非精确规则的暂存替换在提交前新旧两个版本同时存在，另留 25% 的下标余量；
+             * 精确规则原地替换，不需要余量。
+             */
+            uint64_t staged = (uint64_t)l->mask + l->kw + l->host + l->url + l->sni +
+                              (uint64_t)l->combo * (DF_COMBO_MAX_COND + 1);
+            uint64_t max = (uint64_t)l->exact4 + l->exact6 + staged + staged / 4 + 64;
+            cu->max = max > DF_RIDX_MASK ? DF_RIDX_MASK + 1u : (uint32_t)max;
+        }
         if (cu->max > DF_RIDX_MASK) {
             DF_ERRF(e, "user %u: too many rules", u);
             goto fail;
@@ -265,9 +280,16 @@ void df_store_free(struct df_store *s)
 
 /* ---------------- 工具 ---------------- */
 
+/* ACL 结果缓存失效（ACL 重编译后） */
 static void gen_bump(struct df_store *s, unsigned u)
 {
     __atomic_fetch_add(&s->sh->u[u].gen, 1, __ATOMIC_RELEASE);
+}
+
+/* 精确五元组结果缓存失效（精确规则增删、改五元组后）；不影响 ACL 结果缓存 */
+static void xgen_bump(struct df_store *s, unsigned u)
+{
+    __atomic_fetch_add(&s->sh->u[u].xgen, 1, __ATOMIC_RELEASE);
 }
 
 static void rcu_sync(struct df_store *s)
@@ -449,6 +471,7 @@ static int add_exact(struct df_store *s, unsigned u, const struct df_rule_in *r,
     rc->action = (uint16_t)act;
     rc->type = DF_RT_EXACT;
     rc->state = DF_RS_LIVE;
+    rc->flags = REC_COUNTED;
     rc->u.x = r->u.x;
     us->meta[i].prio = r->prio;
     us->meta[i].rule_id = r->rule_id;
@@ -468,7 +491,7 @@ static int add_exact(struct df_store *s, unsigned u, const struct df_rule_in *r,
     else
         cu->n6++;
     us->has_exact = 1;
-    gen_bump(s, u);
+    xgen_bump(s, u);
     return 0;
 undo:
     us->meta[i].flags = 0;
@@ -491,8 +514,11 @@ static void free_rec(struct df_store *s, unsigned u, uint32_t i, int now)
                 free_rec(s, u, df_ridx_local(c->cond[k].atom), now);
     }
     if (rc->type != DF_RT_ATOM) {
-        idmap_del(&cu->map, rc->rule_id);
-        cu->count[rc->type]--;
+        /* 暂存替换时 rule_id 可能已经指向另一个版本 */
+        if (idmap_get(&cu->map, rc->rule_id) == i)
+            idmap_del(&cu->map, rc->rule_id);
+        if (rc->flags & REC_COUNTED)
+            cu->count[rc->type]--;
     }
     if (rc->type != DF_RT_EXACT && rc->type != DF_RT_ATOM)
         free(rc->u.spec);
@@ -506,55 +532,21 @@ static void free_rec(struct df_store *s, unsigned u, uint32_t i, int now)
         free_idx_later(s, u, i);
 }
 
-int df_store_add(struct df_store *s, unsigned u, const struct df_rule_in *r, struct df_err *e)
+/*
+ * 新建一条暂存的非精确规则记录（含组合规则的条件原子）。
+ * 不登记 rule_id、不计数、不改 staged/dirty，由调用方处理。失败返回 0。
+ */
+static uint32_t new_staged_rec(struct df_store *s, unsigned u, const struct df_rule_in *r, int act,
+                               struct df_err *e)
 {
-    struct cuser *cu;
-    struct df_user_sh *us;
+    struct cuser *cu = &s->u[u];
+    struct df_user_sh *us = &s->sh->u[u];
     struct rec *rc;
-    uint32_t i;
-    int act;
+    uint32_t i = alloc_idx(s, u);
 
-    if (u >= s->cfg.nusers) {
-        DF_ERRF(e, "no such user %u", u);
-        return -EINVAL;
-    }
-    cu = &s->u[u];
-    us = &s->sh->u[u];
-    if (r->rule_id == ID_EMPTY || r->rule_id == ID_TOMB) {
-        DF_ERRF(e, "rule id must be 1..4294967294");
-        return -EINVAL;
-    }
-    if (r->prio > DF_PRIO_MAX) {
-        DF_ERRF(e, "priority must be 0..%u", DF_PRIO_MAX);
-        return -EINVAL;
-    }
-    if (idmap_get(&cu->map, r->rule_id)) {
-        DF_ERRF(e, "rule %u already exists", r->rule_id);
-        return -EEXIST;
-    }
-    if (check_action(s, u, &r->act, e) < 0)
-        return -EINVAL;
-    act = intern_action(s, u, &r->act, e);
-    if (act < 0)
-        return -ENOSPC;
-    if (r->type == DF_RT_EXACT)
-        return add_exact(s, u, r, act, e);
-    if (spec_size(r->type) == 0) {
-        DF_ERRF(e, "bad rule type");
-        return -EINVAL;
-    }
-    if (cu->count[r->type] >= type_limit(s, r->type, 0)) {
-        DF_ERRF(e, "rule limit %u reached for this type", type_limit(s, r->type, 0));
-        return -ENOSPC;
-    }
-    if (r->type == DF_RT_COMBO && (r->u.combo.ncond == 0 || r->u.combo.ncond > DF_COMBO_MAX_COND)) {
-        DF_ERRF(e, "combo rule needs 1..%d conditions", DF_COMBO_MAX_COND);
-        return -EINVAL;
-    }
-    i = alloc_idx(s, u);
     if (i == 0) {
-        DF_ERRF(e, "rule table full");
-        return -ENOSPC;
+        DF_ERRF(e, "rule table full (commit pending changes to free slots)");
+        return 0;
     }
     rc = &cu->recs[i];
     memset(rc, 0, sizeof(*rc));
@@ -562,7 +554,7 @@ int df_store_add(struct df_store *s, unsigned u, const struct df_rule_in *r, str
     if (rc->u.spec == NULL) {
         cu->freel[cu->nfree++] = i;
         DF_ERRF(e, "out of memory");
-        return -ENOMEM;
+        return 0;
     }
     memcpy(rc->u.spec, &r->u, spec_size(r->type));
     rc->rule_id = r->rule_id;
@@ -587,11 +579,9 @@ int df_store_add(struct df_store *s, unsigned u, const struct df_rule_in *r, str
                 continue;
             ai = alloc_idx(s, u);
             if (ai == 0) {
-                cu->count[DF_RT_COMBO]++;
-                idmap_put(&cu->map, r->rule_id, i);
-                free_rec(s, u, i, 1);
-                DF_ERRF(e, "rule table full");
-                return -ENOSPC;
+                free_rec(s, u, i, 1);   /* 未登记、未计数：只释放已分配的原子和记录 */
+                DF_ERRF(e, "rule table full (commit pending changes to free slots)");
+                return 0;
             }
             cd->atom = df_ridx(u, ai);
             memset(&cu->recs[ai], 0, sizeof(cu->recs[ai]));
@@ -607,9 +597,65 @@ int df_store_add(struct df_store *s, unsigned u, const struct df_rule_in *r, str
             us->meta[ai].atom_type = cd->type;
         }
     }
+    return i;
+}
+
+static int check_rule(const struct df_store *s, unsigned u, const struct df_rule_in *r, struct df_err *e)
+{
+    if (u >= s->cfg.nusers) {
+        DF_ERRF(e, "no such user %u", u);
+        return -EINVAL;
+    }
+    if (r->rule_id == ID_EMPTY || r->rule_id == ID_TOMB) {
+        DF_ERRF(e, "rule id must be 1..4294967294");
+        return -EINVAL;
+    }
+    if (r->prio > DF_PRIO_MAX) {
+        DF_ERRF(e, "priority must be 0..%u", DF_PRIO_MAX);
+        return -EINVAL;
+    }
+    if (r->type != DF_RT_EXACT && spec_size(r->type) == 0) {
+        DF_ERRF(e, "bad rule type");
+        return -EINVAL;
+    }
+    if (r->type == DF_RT_COMBO && (r->u.combo.ncond == 0 || r->u.combo.ncond > DF_COMBO_MAX_COND)) {
+        DF_ERRF(e, "combo rule needs 1..%d conditions", DF_COMBO_MAX_COND);
+        return -EINVAL;
+    }
+    if (check_action(s, u, &r->act, e) < 0)
+        return -EINVAL;
+    return 0;
+}
+
+int df_store_add(struct df_store *s, unsigned u, const struct df_rule_in *r, struct df_err *e)
+{
+    struct cuser *cu;
+    uint32_t i;
+    int act, rc;
+
+    if ((rc = check_rule(s, u, r, e)) < 0)
+        return rc;
+    cu = &s->u[u];
+    if (idmap_get(&cu->map, r->rule_id)) {
+        DF_ERRF(e, "rule %u already exists", r->rule_id);
+        return -EEXIST;
+    }
+    act = intern_action(s, u, &r->act, e);
+    if (act < 0)
+        return -ENOSPC;
+    if (r->type == DF_RT_EXACT)
+        return add_exact(s, u, r, act, e);
+    if (cu->count[r->type] >= type_limit(s, r->type, 0)) {
+        DF_ERRF(e, "rule limit %u reached for this type", type_limit(s, r->type, 0));
+        return -ENOSPC;
+    }
+    i = new_staged_rec(s, u, r, act, e);
+    if (i == 0)
+        return -ENOSPC;
+    cu->recs[i].flags |= REC_COUNTED;
     idmap_put(&cu->map, r->rule_id, i);
     cu->count[r->type]++;
-    cu->dirty |= dirty_of(rc);
+    cu->dirty |= dirty_of(&cu->recs[i]);
     cu->staged++;
     return 0;
 }
@@ -655,7 +701,16 @@ int df_store_del(struct df_store *s, unsigned u, uint32_t rule_id, struct df_err
         else
             cu->n6--;
         free_rec(s, u, i, 0);
-        gen_bump(s, u);
+        xgen_bump(s, u);
+        return 0;
+    }
+    if (rc->state == DF_RS_ADD && (rc->flags & REC_REPL_NEW)) {
+        /* 删除一条有暂存替换的规则：丢掉新版本，旧版本改为普通的暂存删除 */
+        uint32_t old = rc->link;
+        free_rec(s, u, i, 1);
+        cu->recs[old].flags &= (uint8_t)~REC_REPL_OLD;
+        cu->recs[old].link = 0;
+        idmap_put(&cu->map, rule_id, old);
         return 0;
     }
     if (rc->state == DF_RS_ADD) {          /* 从未发布过，直接释放 */
@@ -669,6 +724,222 @@ int df_store_del(struct df_store *s, unsigned u, uint32_t rule_id, struct df_err
     return 0;
 }
 
+/* ---------------- 原地修改 ---------------- */
+
+static int mask_equal(const struct df_mask_spec *a, const struct df_mask_spec *b)
+{
+    return a->family == b->family && a->proto == b->proto && a->proto_mask == b->proto_mask &&
+           a->wide == b->wide && memcmp(a->sip, b->sip, 16) == 0 &&
+           memcmp(a->sip_mask, b->sip_mask, 16) == 0 && memcmp(a->dip, b->dip, 16) == 0 &&
+           memcmp(a->dip_mask, b->dip_mask, 16) == 0 && a->sport_lo == b->sport_lo &&
+           a->sport_hi == b->sport_hi && a->dport_lo == b->dport_lo && a->dport_hi == b->dport_hi &&
+           memcmp(a->smac, b->smac, 6) == 0 && memcmp(a->smac_mask, b->smac_mask, 6) == 0 &&
+           memcmp(a->dmac, b->dmac, 6) == 0 && memcmp(a->dmac_mask, b->dmac_mask, 6) == 0 &&
+           a->vlan_lo == b->vlan_lo && a->vlan_hi == b->vlan_hi && a->etype == b->etype &&
+           a->etype_mask == b->etype_mask && a->plen_lo == b->plen_lo && a->plen_hi == b->plen_hi &&
+           a->tcpf == b->tcpf && a->tcpf_mask == b->tcpf_mask && a->bidir == b->bidir;
+}
+
+static int kw_equal(const struct df_kw_spec *a, const struct df_kw_spec *b)
+{
+    return a->base == b->base && a->mode == b->mode && a->len == b->len && a->off_lo == b->off_lo &&
+           a->off_hi == b->off_hi && a->len <= DF_KW_MAX_LEN && memcmp(a->value, b->value, a->len) == 0 &&
+           memcmp(a->mask, b->mask, a->len) == 0 && a->has_filter == b->has_filter &&
+           (!a->has_filter || mask_equal(&a->filter, &b->filter));
+}
+
+static int info_equal(const struct df_info_spec *a, const struct df_info_spec *b)
+{
+    return a->match == b->match && a->len == b->len && a->len <= DF_INFO_MAX_LEN &&
+           memcmp(a->pat, b->pat, a->len) == 0;
+}
+
+/* 匹配条件是否相同（逐字段比较，不受结构体填充字节影响；组合规则忽略原子下标） */
+static int spec_equal(uint8_t type, const void *x, const void *y)
+{
+    switch (type) {
+    case DF_RT_MASK: return mask_equal(x, y);
+    case DF_RT_KW: return kw_equal(x, y);
+    case DF_RT_HOST: case DF_RT_URL: case DF_RT_SNI: return info_equal(x, y);
+    case DF_RT_COMBO: {
+        const struct df_combo_spec *a = x, *b = y;
+        if (a->ncond != b->ncond)
+            return 0;
+        for (unsigned k = 0; k < a->ncond; k++) {
+            const struct df_cond *p = &a->cond[k], *q = &b->cond[k];
+            if (p->type != q->type || p->neg != q->neg || p->clause != q->clause)
+                return 0;
+            if (p->type == DF_CT_MASK ? !mask_equal(&p->u.m, &q->u.m)
+                : p->type == DF_CT_KW ? !kw_equal(&p->u.kw, &q->u.kw)
+                : !info_equal(&p->u.info, &q->u.info))
+                return 0;
+        }
+        return 1;
+    }
+    default: return 0;
+    }
+}
+
+static int key_in(const struct df_key5 *k, const struct df_key5 *set, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++)
+        if (memcmp(k, &set[i], sizeof(*k)) == 0)
+            return 1;
+    return 0;
+}
+
+static unsigned exact_keyset(const struct df_exact_spec *x, struct df_key5 *k)
+{
+    exact_keys(x, &k[0], &k[1]);
+    return x->bidir && memcmp(&k[0], &k[1], sizeof(k[0])) != 0 ? 2 : 1;
+}
+
+/*
+ * 精确规则原地替换，立即生效：先登记新五元组，再改动作和优先级，最后删除不再需要的旧五元组。
+ * 替换过程中这条规则始终可以命中，没有空窗。
+ */
+static int replace_exact(struct df_store *s, unsigned u, uint32_t i, const struct df_rule_in *r, int act,
+                         struct df_err *e)
+{
+    struct cuser *cu = &s->u[u];
+    struct rec *rc = &cu->recs[i];
+    struct df_user_sh *us = &s->sh->u[u];
+    const struct df_exact_spec *nx = &r->u.x;
+    uint8_t ofam = rc->u.x.family;
+    struct df_key5 ok[2], nk[2];
+    unsigned non, nnn, added = 0;
+    uint32_t ridx = df_ridx(u, i);
+    int added_idx[2] = {-1, -1};
+
+    if (nx->family != DF_AF_V4 && nx->family != DF_AF_V6) {
+        DF_ERRF(e, "exact rule needs IPv4 or IPv6 addresses");
+        return -EINVAL;
+    }
+    if (nx->family != ofam && (nx->family == DF_AF_V4 ? cu->n4 : cu->n6) >= type_limit(s, DF_RT_EXACT, nx->family)) {
+        DF_ERRF(e, "IPv%u exact rule limit %u reached", nx->family, type_limit(s, DF_RT_EXACT, nx->family));
+        return -ENOSPC;
+    }
+    non = exact_keyset(&rc->u.x, ok);
+    nnn = exact_keyset(nx, nk);
+    for (unsigned k = 0; k < nnn; k++) {
+        uint32_t other = df_exact_get(s->sh->exact, &nk[k], u);
+        if (other && other != ridx) {
+            DF_ERRF(e, "five-tuple already used by rule %u", us->meta[df_ridx_local(other)].rule_id);
+            return -EEXIST;
+        }
+    }
+    for (unsigned k = 0; k < nnn; k++) {
+        if (key_in(&nk[k], ok, non))
+            continue;
+        if (df_exact_set(s->sh->exact, &nk[k], u, ridx, e) < 0) {
+            for (unsigned q = 0; q < added; q++)
+                df_exact_set(s->sh->exact, &nk[added_idx[q]], u, 0, NULL);
+            return -ENOSPC;
+        }
+        added_idx[added++] = (int)k;
+    }
+    __atomic_store_n(&us->meta[i].action, (uint16_t)act, __ATOMIC_RELEASE);
+    __atomic_store_n(&us->meta[i].prio, r->prio, __ATOMIC_RELEASE);
+    for (unsigned k = 0; k < non; k++)
+        if (!key_in(&ok[k], nk, nnn))
+            df_exact_set(s->sh->exact, &ok[k], u, 0, NULL);
+    if (nx->family != ofam) {
+        if (ofam == DF_AF_V4) {
+            cu->n4--;
+            cu->n6++;
+        } else {
+            cu->n6--;
+            cu->n4++;
+        }
+    }
+    rc->u.x = *nx;
+    rc->prio = r->prio;
+    rc->action = (uint16_t)act;
+    xgen_bump(s, u);
+    return 0;
+}
+
+int df_store_replace(struct df_store *s, unsigned u, const struct df_rule_in *r, int *immediate,
+                     struct df_err *e)
+{
+    struct cuser *cu;
+    struct rec *rc;
+    uint32_t i, j, old;
+    int act, ret;
+
+    *immediate = 0;
+    if ((ret = check_rule(s, u, r, e)) < 0)
+        return ret;
+    cu = &s->u[u];
+    i = idmap_get(&cu->map, r->rule_id);
+    if (i == 0) {
+        DF_ERRF(e, "rule %u not found", r->rule_id);
+        return -ENOENT;
+    }
+    rc = &cu->recs[i];
+    if (rc->state == DF_RS_DEL) {
+        DF_ERRF(e, "rule %u is pending deletion; commit or rollback first", r->rule_id);
+        return -EBUSY;
+    }
+    if (rc->type != r->type) {
+        DF_ERRF(e, "rule %u: type cannot be changed (delete it and add a new rule)", r->rule_id);
+        return -EINVAL;
+    }
+    act = intern_action(s, u, &r->act, e);
+    if (act < 0)
+        return -ENOSPC;
+    if (r->type == DF_RT_EXACT) {
+        ret = replace_exact(s, u, i, r, act, e);
+        *immediate = ret == 0;
+        return ret;
+    }
+
+    if (rc->state == DF_RS_ADD) {
+        /* 还没发布的版本：直接换成新版本，仍然等待提交 */
+        old = (rc->flags & REC_REPL_NEW) ? rc->link : 0;
+        j = new_staged_rec(s, u, r, act, e);
+        if (j == 0)
+            return -ENOSPC;
+        if (old) {
+            cu->recs[j].flags |= REC_REPL_NEW;
+            cu->recs[j].link = old;
+            cu->recs[old].link = j;
+        } else {
+            cu->recs[j].flags |= REC_COUNTED;
+            cu->count[r->type]++;
+        }
+        free_rec(s, u, i, 1);
+        idmap_put(&cu->map, r->rule_id, j);
+        cu->dirty |= dirty_of(&cu->recs[j]);
+        return 0;
+    }
+
+    if (spec_equal(r->type, rc->u.spec, &r->u)) {
+        /* 匹配条件不变：动作立即生效，优先级按优先级调整处理 */
+        __atomic_store_n(&s->sh->u[u].meta[i].action, (uint16_t)act, __ATOMIC_RELEASE);
+        rc->action = (uint16_t)act;
+        *immediate = 1;
+        if (r->prio != rc->prio)
+            return df_store_prio_batch(s, u, &r->rule_id, &r->prio, 1, e);
+        return 0;
+    }
+
+    /* 匹配条件变了：新版本暂存，提交时替换旧版本；提交前旧版本继续生效 */
+    j = new_staged_rec(s, u, r, act, e);
+    if (j == 0)
+        return -ENOSPC;
+    rc = &cu->recs[i];
+    cu->recs[j].flags |= REC_REPL_NEW;
+    cu->recs[j].link = i;
+    rc->flags |= REC_REPL_OLD;
+    rc->link = j;
+    cu->dirty |= dirty_of(rc) | dirty_of(&cu->recs[j]);
+    set_state_tree(cu, i, DF_RS_DEL);
+    idmap_put(&cu->map, r->rule_id, j);
+    cu->staged++;
+    return 0;
+}
+
 int df_store_rollback(struct df_store *s, unsigned u)
 {
     struct cuser *cu = &s->u[u];
@@ -677,10 +948,15 @@ int df_store_rollback(struct df_store *s, unsigned u)
         struct rec *rc = &cu->recs[i];
         if (rc->type == DF_RT_ATOM || rc->state == DF_RS_FREE)
             continue;
-        if (rc->state == DF_RS_ADD)
+        if (rc->state == DF_RS_ADD) {
             free_rec(s, u, i, 1);
-        else if (rc->state == DF_RS_DEL)
+        } else if (rc->state == DF_RS_DEL) {
+            /* 被替换的旧版本重新登记 rule_id（新版本可能在它之前或之后释放） */
+            rc->flags &= (uint8_t)~REC_REPL_OLD;
+            rc->link = 0;
+            idmap_put(&cu->map, rc->rule_id, i);
             set_state_tree(cu, i, DF_RS_LIVE);
+        }
     }
     cu->dirty = 0;
     cu->staged = 0;
@@ -985,7 +1261,8 @@ out:
         }
     }
     __atomic_store_n(&sh->rt, nrt, __ATOMIC_RELEASE);
-    gen_bump(s, u);
+    if (what & D_ACL_ALL)
+        gen_bump(s, u);   /* 流上缓存的只有 ACL 结果；其他引擎的结果每包按当前元数据比较 */
     rcu_sync(s);
 
     for (unsigned k = 0; k < DF_ACL_NK; k++)
@@ -1004,16 +1281,32 @@ out:
             struct rec *r = &cu->recs[i];
             if (r->type == DF_RT_ATOM)
                 continue;
-            if (r->state == DF_RS_ADD)
+            if (r->state == DF_RS_ADD) {
+                r->flags &= (uint8_t)~REC_REPL_NEW;
+                r->link = 0;
                 set_state_tree(cu, i, DF_RS_LIVE);
-            else if (r->state == DF_RS_DEL)
+            } else if (r->state == DF_RS_DEL) {
+                if (r->flags & REC_REPL_OLD) {
+                    /* 替换完成：计数和命中统计转给新版本 */
+                    uint32_t j = r->link;
+                    struct df_rule_cnt *from = &sh->u[u].cnt[i], *to = &sh->u[u].cnt[j];
+                    __atomic_fetch_add(&to->pkts, from->pkts, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&to->bytes, from->bytes, __ATOMIC_RELAXED);
+                    if (from->last_ts > to->last_ts)
+                        __atomic_store_n(&to->last_ts, from->last_ts, __ATOMIC_RELAXED);
+                    r->flags &= (uint8_t)~REC_COUNTED;
+                    cu->recs[j].flags |= REC_COUNTED;
+                }
                 free_rec(s, u, i, 1);
+            }
         }
         cu->staged = 0;
     }
     while (cu->npend)
         cu->freel[cu->nfree++] = cu->pend[--cu->npend];
-    cu->dirty &= ~what;
+    /* 只有提交才消化暂存修改；优先级重编译（full == 0）不能清掉暂存修改留下的重编译标记 */
+    if (full)
+        cu->dirty &= ~what;
     s->commits++;
     s->last_build_us = now_us() - t0;
     return 0;
@@ -1059,6 +1352,14 @@ static int set_prio(struct df_store *s, unsigned u, uint32_t rule_id, uint32_t p
     __atomic_store_n(&s->sh->u[u].meta[i].prio, prio, __ATOMIC_RELEASE);
     if (rc->type == DF_RT_MASK && rc->state != DF_RS_ADD)
         *acl_kinds |= df_acl_kinds_of(rc->u.spec);
+    if (rc->flags & REC_REPL_NEW) {
+        /* 有暂存替换：正在生效的旧版本也立即改用新优先级 */
+        struct rec *old = &cu->recs[rc->link];
+        old->prio = prio;
+        __atomic_store_n(&s->sh->u[u].meta[rc->link].prio, prio, __ATOMIC_RELEASE);
+        if (old->type == DF_RT_MASK)
+            *acl_kinds |= df_acl_kinds_of(old->u.spec);
+    }
     return 0;
 }
 
@@ -1083,10 +1384,10 @@ int df_store_prio_batch(struct df_store *s, unsigned u, const uint32_t *ids, con
             return -ENOENT;
         }
     }
+    /* 精确、关键字、HOST/URL/SNI、组合规则的结果每包按元数据里的当前优先级比较，改完立即生效 */
     for (unsigned i = 0; i < n && rc == 0; i++)
         rc = set_prio(s, u, ids[i], prios[i], &kinds, e);
-    gen_bump(s, u);
-    /* ACL 内部按优先级选结果，需要用新优先级重编译（只针对已发布的规则） */
+    /* ACL 内部按优先级选结果，需要用新优先级重编译（只针对已发布的规则），重编译后 ACL 结果缓存失效 */
     if (kinds) {
         int r2 = rebuild(s, u, 0, kinds, e);
         if (rc == 0)
@@ -1195,12 +1496,12 @@ int df_store_get(const struct df_store *s, unsigned u, uint32_t rule_id, struct 
     if (out)
         rec_out(s, u, &s->u[u].recs[i], out);
     if (state)
-        *state = s->u[u].recs[i].state;
+        *state = (s->u[u].recs[i].flags & REC_REPL_NEW) ? DF_RS_UPD : s->u[u].recs[i].state;
     return 0;
 }
 
-int df_store_next(const struct df_store *s, unsigned u, uint32_t *cursor, uint8_t type,
-                  struct df_rule_in *out, uint8_t *state)
+static int next_view(const struct df_store *s, unsigned u, uint32_t *cursor, uint8_t type, int published,
+                     struct df_rule_in *out, uint8_t *state)
 {
     const struct cuser *cu;
 
@@ -1211,15 +1512,29 @@ int df_store_next(const struct df_store *s, unsigned u, uint32_t *cursor, uint8_
         const struct rec *rc = &cu->recs[i];
         if (rc->state == DF_RS_FREE || rc->type == DF_RT_ATOM || (type && rc->type != type))
             continue;
+        if (published ? rc->state == DF_RS_ADD : (rc->flags & REC_REPL_OLD) != 0)
+            continue;
         *cursor = i;
         if (out)
             rec_out(s, u, rc, out);
         if (state)
-            *state = rc->state;
+            *state = (rc->flags & REC_REPL_NEW) ? DF_RS_UPD : rc->state;
         return 1;
     }
     *cursor = cu->max;
     return 0;
+}
+
+int df_store_next(const struct df_store *s, unsigned u, uint32_t *cursor, uint8_t type,
+                  struct df_rule_in *out, uint8_t *state)
+{
+    return next_view(s, u, cursor, type, 0, out, state);
+}
+
+int df_store_next_published(const struct df_store *s, unsigned u, uint32_t *cursor, uint8_t type,
+                            struct df_rule_in *out, uint8_t *state)
+{
+    return next_view(s, u, cursor, type, 1, out, state);
 }
 
 uint32_t df_store_count(const struct df_store *s, unsigned u, uint8_t type)
@@ -1234,6 +1549,16 @@ uint32_t df_store_ridx(const struct df_store *s, unsigned u, uint32_t rule_id)
         return 0;
     i = idmap_get(&s->u[u].map, rule_id);
     return i ? df_ridx(u, i) : 0;
+}
+
+uint32_t df_store_slots_free(const struct df_store *s, unsigned u)
+{
+    return u < s->cfg.nusers ? s->u[u].nfree + s->u[u].npend : 0;
+}
+
+uint32_t df_store_slots_total(const struct df_store *s, unsigned u)
+{
+    return u < s->cfg.nusers ? s->u[u].max : 0;
 }
 
 uint64_t df_store_commits(const struct df_store *s) { return s->commits; }

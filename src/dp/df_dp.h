@@ -52,7 +52,8 @@ struct df_user_sh {
     struct df_encap     *encap;    /* [DF_MAX_ENCAPS + 1] */
     struct df_rule_cnt  *cnt;      /* [max_rules + 1] */
     uint32_t             max_rules;
-    uint32_t             gen;      /* 头部规则或优先级变化时递增，使流缓存失效 */
+    uint32_t             gen;      /* ACL（带掩码规则）重编译后递增，使流上缓存的 ACL 结果失效 */
+    uint32_t             xgen;     /* 精确五元组规则增删改后递增，使流上缓存的精确规则结果失效 */
     uint16_t             default_act;   /* 未命中时的动作下标，0 表示丢弃 */
     uint8_t              enabled;
     uint8_t              has_exact;

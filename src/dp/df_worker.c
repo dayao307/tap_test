@@ -39,7 +39,10 @@ struct df_reasm {
 
 struct sc_ent {
     uint32_t ridx;
+    uint16_t inc;      /* 规则下标的化身号：下标被新规则复用后，旧的累计值不能记到新规则上 */
+    uint16_t pad;
     uint32_t pkts;
+    uint32_t pad2;
     uint64_t bytes;
 };
 
@@ -92,7 +95,6 @@ struct pctx {
     uint8_t             dir;
     uint8_t             swapped;
     uint8_t             flowable;
-    uint8_t             need_static;   /* 位图：需要重新计算头部规则的用户 */
     uint8_t             natoms;
     uint32_t            best[DF_MAX_USER];
     uint32_t            bprio[DF_MAX_USER];
@@ -208,9 +210,17 @@ int df_worker_cmd(struct df_worker *w, const struct df_cmd *c)
 static void sc_flush_ent(struct df_worker *w, struct sc_ent *e)
 {
     struct df_rule_cnt *c;
+    const struct df_rule_meta *mt;
 
     if (e->ridx == 0 || e->pkts == 0)
         return;
+    mt = df_meta(w->sh, e->ridx);
+    if (__atomic_load_n(&mt->inc, __ATOMIC_ACQUIRE) != e->inc ||
+        !(__atomic_load_n(&mt->flags, __ATOMIC_ACQUIRE) & DF_RMF_ACTIVE)) {
+        e->pkts = 0;           /* 规则已删除或下标已复用：丢弃 */
+        e->bytes = 0;
+        return;
+    }
     c = &w->sh->u[df_ridx_user(e->ridx)].cnt[df_ridx_local(e->ridx)];
     __atomic_fetch_add(&c->pkts, e->pkts, __ATOMIC_RELAXED);
     __atomic_fetch_add(&c->bytes, e->bytes, __ATOMIC_RELAXED);
@@ -219,13 +229,14 @@ static void sc_flush_ent(struct df_worker *w, struct sc_ent *e)
     e->bytes = 0;
 }
 
-static inline void sc_count(struct df_worker *w, uint32_t ridx, uint32_t len)
+static inline void sc_count(struct df_worker *w, uint32_t ridx, uint16_t inc, uint32_t len)
 {
     struct sc_ent *e = &w->sc[(ridx * 0x9E3779B1u) >> (32 - SC_BITS)];
 
-    if (e->ridx != ridx) {
+    if (e->ridx != ridx || e->inc != inc) {
         sc_flush_ent(w, e);
         e->ridx = ridx;
+        e->inc = inc;
     }
     e->pkts++;
     e->bytes += len;
@@ -397,7 +408,7 @@ static inline void cand(struct df_worker *w, struct pctx *p, uint32_t ridx)
     if (!meta_live(mt))
         return;
     if (w->sh->stats_all_hits)
-        sc_count(w, ridx, p->len);
+        sc_count(w, ridx, mt->inc, p->len);
     if (mt->prio < p->bprio[u]) {
         p->bprio[u] = mt->prio;
         p->best[u] = ridx;
@@ -785,44 +796,72 @@ static void flow_stage(struct df_worker *w, struct pctx *P, uint16_t n)
     }
 }
 
-/* 头部规则（精确五元组 + N4/N6 ACL）：按流按方向缓存 */
+/*
+ * 头部规则（精确五元组 + N4/N6 ACL）：结果按流按方向缓存。
+ * 精确规则和 ACL 各有一个版本号（xgen / gen）：增删精确规则只让精确结果重查，ACL 结果不受影响。
+ */
 static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pctx *P, uint16_t n)
 {
     struct df_shared *sh = w->sh;
     const struct df_key5 *keys[BURST_MAX];
     const struct df_xslot *xs[BURST_MAX];
-    uint32_t sbest[BURST_MAX][DF_MAX_USER];   /* ACL 结果 */
-    uint32_t gen[DF_MAX_USER];
-    uint16_t idx[BURST_MAX], ns = 0;
+    uint32_t sbest[BURST_MAX][DF_MAX_USER];   /* ACL 结果，按 ai[] 顺序 */
+    uint32_t gen[DF_MAX_USER], xgen[DF_MAX_USER];
+    uint8_t need_x[BURST_MAX], need_a[BURST_MAX];
+    uint16_t xi[BURST_MAX], ai[BURST_MAX], nx = 0, na = 0;
 
     /* 先取版本号再查表：查表期间规则有变化时，缓存的版本号是旧的，下个报文会重新计算 */
-    for (unsigned u = 0; u < sh->nusers; u++)
+    for (unsigned u = 0; u < sh->nusers; u++) {
         gen[u] = __atomic_load_n(&sh->u[u].gen, __ATOMIC_ACQUIRE);
+        xgen[u] = __atomic_load_n(&sh->u[u].xgen, __ATOMIC_ACQUIRE);
+    }
     for (uint16_t i = 0; i < n; i++) {
         struct pctx *p = &P[i];
-        p->need_static = 0;
+
+        need_x[i] = need_a[i] = 0;
         if (p->k->family == DF_AF_NONE)
             continue;
         for (unsigned u = 0; u < sh->nusers; u++) {
             if (!sh->u[u].enabled)
                 continue;
-            if (p->f && p->f->gen[p->dir][u] == gen[u]) {
+            if (p->f && p->f->xgen[p->dir][u] == xgen[u])
                 cand(w, p, p->f->xbest[p->dir][u]);
+            else
+                need_x[i] |= (uint8_t)(1u << u);
+            if (p->f && p->f->gen[p->dir][u] == gen[u])
                 cand(w, p, p->f->best[p->dir][u]);
-                continue;
-            }
-            p->need_static |= (uint8_t)(1u << u);
+            else
+                need_a[i] |= (uint8_t)(1u << u);
         }
-        if (p->need_static) {
-            keys[ns] = p->k;
-            idx[ns++] = i;
+        if (need_x[i]) {
+            keys[nx] = p->k;
+            xi[nx++] = i;
+        }
+        if (need_a[i])
+            ai[na++] = i;
+    }
+
+    if (nx) {
+        df_exact_lookup(sh->exact, keys, nx, xs);
+        for (uint16_t j = 0; j < nx; j++) {
+            struct pctx *p = &P[xi[j]];
+            for (unsigned u = 0; u < sh->nusers; u++) {
+                uint32_t x;
+                if (!(need_x[xi[j]] & (1u << u)))
+                    continue;
+                x = xs[j] ? __atomic_load_n(&xs[j]->r[u], __ATOMIC_ACQUIRE) : 0;
+                cand(w, p, x);
+                if (p->f) {
+                    p->f->xbest[p->dir][u] = x;
+                    p->f->xgen[p->dir][u] = xgen[u];
+                }
+            }
         }
     }
-    if (ns == 0)
+    if (na == 0)
         return;
-    df_exact_lookup(sh->exact, keys, ns, xs);
-    memset(sbest, 0, sizeof(sbest[0]) * ns);
 
+    memset(sbest, 0, sizeof(sbest[0]) * na);
     for (unsigned u = 0; u < sh->nusers; u++) {
         for (unsigned kind = DF_ACL_N4; kind <= DF_ACL_N6; kind++) {
             const struct df_acl_set *set = rt->acl[u][kind];
@@ -833,9 +872,9 @@ static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pct
 
             if (set == NULL)
                 continue;
-            for (uint16_t j = 0; j < ns; j++) {
-                struct pctx *p = &P[idx[j]];
-                if (!(p->need_static & (1u << u)) ||
+            for (uint16_t j = 0; j < na; j++) {
+                struct pctx *p = &P[ai[j]];
+                if (!(need_a[ai[j]] & (1u << u)) ||
                     p->k->family != (kind == DF_ACL_N4 ? DF_AF_V4 : DF_AF_V6))
                     continue;
                 df_acl_fill(kind, p->pm, sh->match_inner, p->d, in[m]);
@@ -853,16 +892,13 @@ static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pct
                 sbest[map[q]][u] = better(sh, sbest[map[q]][u], res[q]);
         }
     }
-    for (uint16_t j = 0; j < ns; j++) {
-        struct pctx *p = &P[idx[j]];
+    for (uint16_t j = 0; j < na; j++) {
+        struct pctx *p = &P[ai[j]];
         for (unsigned u = 0; u < sh->nusers; u++) {
-            uint32_t x = xs[j] ? __atomic_load_n(&xs[j]->r[u], __ATOMIC_ACQUIRE) : 0;
-            if (!(p->need_static & (1u << u)))
+            if (!(need_a[ai[j]] & (1u << u)))
                 continue;
-            cand(w, p, x);
             cand(w, p, sbest[j][u]);
             if (p->f) {
-                p->f->xbest[p->dir][u] = x;
                 p->f->best[p->dir][u] = sbest[j][u];
                 p->f->gen[p->dir][u] = gen[u];
             }
@@ -953,7 +989,7 @@ static void output_stage(struct df_worker *w, struct pctx *p, int inner, uint16_
         if (df_ridx_valid(ridx)) {
             any = 1;
             if (!sh->stats_all_hits)
-                sc_count(w, ridx, p->len);
+                sc_count(w, ridx, us->meta[df_ridx_local(ridx)].inc, p->len);
             a = &us->act[us->meta[df_ridx_local(ridx)].action];
         } else if (us->default_act) {
             a = &us->act[us->default_act];

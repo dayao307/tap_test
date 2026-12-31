@@ -385,6 +385,7 @@ static int make_tables(struct df_app *a, struct df_err *e)
     sc.nworkers = a->nworkers;
     sc.kw_engine = c->kw_engine;
     sc.acl_max_size = c->acl_max_size;
+    sc.acl_chunk = c->acl_chunk;
     sc.socket = SOCKET_ID_ANY;
     a->store = df_store_create(&a->sh, &sc, e);
     return a->store ? 0 : -1;

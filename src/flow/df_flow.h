@@ -35,7 +35,7 @@ struct df_reasm;
 
 /*
  * 流表项按访问频率排列，每项 384 字节（6 个缓存行，64 字节对齐）：
- * 第 0~2 行每个报文都会访问；第 3 行在有动态规则或 HOST/SNI 结果时访问；其余只在导出和老化时访问。
+ * 第 0~3 行每个报文都会访问（查表后预取）；其余只在导出、老化和 HOST/SNI 识别时访问。
  */
 struct df_flow {
     /* 第 0 行：计数、超时 */
@@ -53,22 +53,23 @@ struct df_flow {
     uint8_t  ninfo_atoms;
     uint8_t  in_port;
     uint32_t pad0;
-    /* 第 1 行：头部规则缓存 */
-    uint32_t gen[2][DF_MAX_USER];   /* 缓存版本（按方向） */
-    uint32_t best[2][DF_MAX_USER];  /* N4/N6 ACL 结果（按方向） */
-    /* 第 2 行 */
-    uint32_t xbest[2][DF_MAX_USER]; /* 精确五元组结果（按方向） */
+    /* 第 1 行：ACL（带掩码规则）结果缓存，按方向 */
+    uint32_t gen[2][DF_MAX_USER];
+    uint32_t best[2][DF_MAX_USER];
+    /* 第 2 行：精确五元组结果缓存，按方向 */
+    uint32_t xgen[2][DF_MAX_USER];
+    uint32_t xbest[2][DF_MAX_USER];
+    /* 第 3 行：动态规则、HOST/SNI/URL 结果 */
     uint32_t dyn[DF_MAX_USER];      /* 动态规则（关键字规则 ridx） */
+    uint32_t dyn_exp[DF_MAX_USER];
+    uint32_t info_best[DF_MAX_USER];
     uint16_t dyn_inc[DF_MAX_USER];
     uint16_t info_inc[DF_MAX_USER];
-    /* 第 3 行 */
-    uint32_t info_best[DF_MAX_USER];
-    uint32_t dyn_exp[DF_MAX_USER];
+    /* 第 4~5 行 */
     uint32_t info_atoms[DF_FLOW_INFO_ATOMS];
     uint32_t prev, next;            /* 时间轮链表（下标 + 1，0 表示空） */
     uint32_t first_ts;
     uint32_t pad1;
-    /* 第 4~5 行：导出、重组、key */
     uint64_t exp_pkts[2], exp_bytes[2];  /* 上次导出 NetFlow 时的计数 */
     struct df_reasm *reasm;
     struct df_fkey key;

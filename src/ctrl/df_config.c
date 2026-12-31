@@ -860,7 +860,7 @@ static int parse_root(const struct df_jval *r, struct df_config *c, struct df_er
         "mbufs_per_socket", "mbuf_data_room", "ring_size", "flow", "info_max_pkts",
         "dynamic_timeout", "session_dmac_oui", "stats_all_hits", "keyword_engine",
         "acl_max_size_mb", "limits", "netflow", "mgmt", "users", "log_level", "keyword_max_pkts",
-        "keyword_max_bytes", NULL};
+        "keyword_max_bytes", "acl_chunk_rules", NULL};
     static const char *const log_n[] = {"err", "warn", "info", "debug", NULL};
     static const int log_v[] = {DF_LOG_ERR, DF_LOG_WARN, DF_LOG_INFO, DF_LOG_DEBUG};
     static const char *const layer_n[] = {"inner", "outer", NULL};
@@ -919,7 +919,8 @@ static int parse_root(const struct df_jval *r, struct df_config *c, struct df_er
         get_u32(r, "", "acl_max_size_mb", 0, 65536, &acl_mb, e) < 0 ||
         get_enum(r, "", "log_level", log_n, log_v, &c->log_level, e) < 0 ||
         get_u32(r, "", "keyword_max_pkts", 0, 0xffffffffu, &c->kw_max_pkts, e) < 0 ||
-        get_u32(r, "", "keyword_max_bytes", 0, 65535, &c->kw_max_bytes, e) < 0)
+        get_u32(r, "", "keyword_max_bytes", 0, 65535, &c->kw_max_bytes, e) < 0 ||
+        get_u32(r, "", "acl_chunk_rules", 0, 100000000, &c->acl_chunk, e) < 0)
         return -1;
     c->kw_engine = kwe;
     c->acl_max_size = (size_t)acl_mb << 20;
