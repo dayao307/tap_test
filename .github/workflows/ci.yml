@@ -431,9 +431,9 @@ jobs:
           echo "== $deb"
           dpkg-deb --info "$deb"
           dpkg-deb --contents "$deb"
-          dpkg-deb --field "$deb" Depends | grep -q 'librte-eal' \
+          dpkg-deb --field "$deb" Depends | grep 'librte-eal' > /dev/null \
             || { echo "::error::DEB Depends does not list the DPDK libraries (dpkg-shlibdeps)"; exit 1; }
-          dpkg-deb --info "$deb" conffiles | grep -qx /etc/dfwd/dfwd.json \
+          dpkg-deb --info "$deb" conffiles | grep -x /etc/dfwd/dfwd.json > /dev/null \
             || { echo "::error::/etc/dfwd/dfwd.json is not a DEB conffile"; exit 1; }
           echo "== $rpm"
           rpm -qpi "$rpm"
@@ -442,9 +442,9 @@ jobs:
           rpm -qpR "$rpm"
           echo "== RPM scripts"
           rpm -qp --scripts "$rpm"
-          rpm -qp --qf '[%{FILENAMES} %{FILEFLAGS:fflags}\n]' "$rpm" | grep -qx '/etc/dfwd/dfwd.json cn' \
+          rpm -qp --qf '[%{FILENAMES} %{FILEFLAGS:fflags}\n]' "$rpm" | grep -x '/etc/dfwd/dfwd.json cn' > /dev/null \
             || { echo "::error::/etc/dfwd/dfwd.json is not %config(noreplace) in the RPM"; exit 1; }
-          rpm -qpR "$rpm" | grep -q '^librte_eal' \
+          rpm -qpR "$rpm" | grep '^librte_eal' > /dev/null \
             || echo "::warning title=package-deb::the CPack RPM has no automatic librte_* dependencies"
           echo "== $tgz"
           tar -tzvf "$tgz"
@@ -471,7 +471,7 @@ jobs:
           [ "$mode" = "700 root" ] || { echo "::error::/var/lib/dfwd is '$mode', expected '700 root'"; exit 1; }
           mode=$(stat -c '%a' /etc/dfwd/dfwd.json)
           [ "$mode" = 640 ] || { echo "::error::/etc/dfwd/dfwd.json has mode $mode, expected 640"; exit 1; }
-          dpkg-query -W -f='${Conffiles}\n' dfwd | grep -q ' /etc/dfwd/dfwd.json ' \
+          dpkg-query -W -f='${Conffiles}\n' dfwd | grep ' /etc/dfwd/dfwd.json ' > /dev/null \
             || { echo "::error::dpkg does not track /etc/dfwd/dfwd.json as a conffile"; exit 1; }
           # 默认不启用、不启动
           state=$(systemctl is-enabled dfwd.service || true)
@@ -584,7 +584,7 @@ jobs:
             || { echo "::error::packaging/rpm/dfwd.spec Version '$spec_ver' differs from the CMake project version '$ver'"; exit 1; }
           mkdir -p build/rpm/SOURCES
           git archive --format=tar.gz --prefix="tap-$ver/" -o "build/rpm/SOURCES/tap-$ver.tar.gz" HEAD
-          tar -tzf "build/rpm/SOURCES/tap-$ver.tar.gz" | grep -qx "tap-$ver/packaging/rpm/dfwd.spec"
+          tar -tzf "build/rpm/SOURCES/tap-$ver.tar.gz" | grep -x "tap-$ver/packaging/rpm/dfwd.spec" > /dev/null
           echo "VER=$ver" >> "$GITHUB_ENV"
 
       - name: Build, install and check the RPM in a container

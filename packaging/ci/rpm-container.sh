@@ -40,7 +40,7 @@ echo "dpdk-devel $dpdk_ver"
 rpmbuild_opts=()
 builddep_opts=()
 if [ "$(uname -m)" = x86_64 ]; then
-    if dnf -q repoquery hyperscan-devel 2> /dev/null | grep -q .; then
+    if dnf -q repoquery hyperscan-devel 2> /dev/null | grep . > /dev/null; then
         echo "hyperscan-devel available"
     else
         echo "::warning title=package-rpm::hyperscan-devel is not available on ${PRETTY_NAME:-$ID}; building --without hyperscan (builtin keyword engine)"
@@ -70,7 +70,7 @@ rpm -qpi "$rpm"
 rpm -qplv "$rpm"
 echo "== requires"
 rpm -qpR "$rpm"
-rpm -qpR "$rpm" | grep -q '^librte_eal\.so' || fail "automatic dependencies do not include librte_eal"
+rpm -qpR "$rpm" | grep '^librte_eal\.so' > /dev/null || fail "automatic dependencies do not include librte_eal"
 echo "== config files"
 rpm -qp --qf '[%{FILENAMES} %{FILEFLAGS:fflags}\n]' "$rpm" | grep -x '/etc/dfwd/dfwd.json cn' \
     || fail "/etc/dfwd/dfwd.json is not %config(noreplace)"
