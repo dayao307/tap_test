@@ -1,0 +1,23 @@
+-- The C compiler identification is GNU 11.5.0
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/bin/cc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Found PkgConfig: /usr/bin/pkg-config (found version "1.8.0") 
+-- Looking for pthread.h
+-- Looking for pthread.h - found
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE  
+-- Checking for module 'libdpdk'
+--   Found libdpdk, version 23.11.0
+-- Checking for module 'libhs'
+--   Package 'libhs', required by 'virtual:world', not found
+-- Hyperscan not found: keyword engine = builtin
+-- DPDK 23.11.0 found: building dfwd
+-- Install RPATH (DF_INSTALL_RPATH=AUTO): /projects/sandbox/.deps/dpdk/lib
+-- Install layout: programs /usr/local/bin, unit /usr/lib/systemd/system/dfwd.service, config /usr/local/etc/dfwd/dfwd.json, setup /usr/local/libexec/dfwd/dfwd-setup
+-- Configuring done
+-- Generating done
+-- Build files have been written to: /projects/sandbox/tap_test/build

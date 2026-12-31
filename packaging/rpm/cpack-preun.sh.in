@@ -1,0 +1,10 @@
+# CPack RPM preun 脚本（由 CMake 从 packaging/rpm/cpack-preun.sh.in 生成；内容直接嵌进 spec，不要写百分号）。
+# $1：0 卸载，1 升级。与 systemd 宏 systemd_preun 相同：卸载时停止并 disable，升级时不动。
+if [ "$1" -eq 0 ] && command -v systemctl > /dev/null 2>&1; then
+    if [ -d /run/systemd/system ]; then
+        systemctl --no-reload disable --now dfwd.service > /dev/null 2>&1 || :
+    else
+        systemctl --no-reload disable dfwd.service > /dev/null 2>&1 || :
+    fi
+fi
+exit 0

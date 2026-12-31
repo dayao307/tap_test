@@ -1,0 +1,32 @@
+{
+  "rules": [
+    {"id": 101, "type": "exact", "prio": 100,
+     "sip": "10.0.1.1", "dip": "10.0.1.2", "sport": 40001, "dport": 80, "proto": "tcp",
+     "action": {"verdict": "forward", "port": "out1"}},
+    {"id": 102, "type": "exact", "prio": 100,
+     "sip": "2001:db8:1::1", "dip": "2001:db8:1::2", "sport": 40002, "dport": 443, "proto": "tcp",
+     "bidir": true,
+     "action": {"port": "out2"}},
+    {"id": 201, "type": "mask", "prio": 200,
+     "sip": "10.0.2.0/24", "dport": "8000-8099", "proto": "tcp",
+     "action": {"port": "out2"}},
+    {"id": 301, "type": "keyword", "prio": 50,
+     "base": "payload", "pattern": "str:E2E-SECRET-KEY", "offset": "any",
+     "action": {"port": "out1", "bind_dynamic": true, "dynamic_timeout": 120}},
+    {"id": 701, "type": "mask", "prio": 300,
+     "dip": "10.0.7.0/25",
+     "action": {"port": "out1", "truncate": 96}},
+    {"id": 702, "type": "mask", "prio": 300,
+     "dip": "10.0.7.128/25",
+     "action": {"port": "out1", "truncate": 128, "fix_len": true}},
+    {"id": 801, "type": "mask", "prio": 300,
+     "dip": "10.0.8.0/24",
+     "action": {"port": "out1"}},
+    {"id": 1001, "type": "mask", "prio": 500,
+     "dip": "10.0.10.0/24",
+     "action": {"port": "out1"}},
+    {"id": 1002, "type": "exact", "prio": 100,
+     "sip": "10.0.10.1", "dip": "10.0.10.2", "sport": 47000, "dport": 80, "proto": "tcp",
+     "action": {"port": "out2"}}
+  ]
+}

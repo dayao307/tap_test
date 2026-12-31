@@ -1,0 +1,22 @@
+{
+  "rules": [
+    {"id": 401, "type": "host", "prio": 100,
+     "pattern": "*.e2e-http.example",
+     "action": {"port": "out2"}},
+    {"id": 501, "type": "sni", "prio": 100,
+     "pattern": "pq.e2e-tls.example",
+     "action": {"port": "out1"}},
+    {"id": 601, "type": "mask", "prio": 100,
+     "dip": "10.0.6.0/24",
+     "action": {"port": "out2", "strip": ["tunnel"]}},
+    {"id": 602, "type": "mask", "prio": 100,
+     "dip": "2001:db8:6::/64",
+     "action": {"port": "out2", "strip": ["tunnel"]}},
+    {"id": 801, "type": "mask", "prio": 100,
+     "dip": "10.0.8.0/24",
+     "action": {"port": "out2", "truncate": 64}},
+    {"id": 1101, "type": "mask", "prio": 100,
+     "dip": "10.0.11.0/24", "vlan": 100,
+     "action": {"port": "out1", "strip": ["vlan"]}}
+  ]
+}

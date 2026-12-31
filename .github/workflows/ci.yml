@@ -1,0 +1,616 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+  # Ubuntu 24.04 (noble) 自带 DPDK 23.11；Hyperscan（x86）/ Vectorscan（ARM）在各 job 里按架构安装
+  APT_BASE: cmake ninja-build pkg-config libdpdk-dev libpcap-dev libnuma-dev python3 curl
+
+jobs:
+  # ---------------------------------------------------------------- 编译 + 单元测试
+  build-test:
+    name: build-test (${{ matrix.arch }}, ${{ matrix.cc }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, arm]
+        cc: [gcc, clang]
+        include:
+          - arch: x86
+            os: ubuntu-24.04
+          - arch: arm
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          if [ "$(dpkg --print-architecture)" = amd64 ]; then hs=libhyperscan-dev; else hs=libvectorscan-dev; fi
+          sudo apt-get update -q
+          avail() { c=$(apt-cache policy "$1" | sed -n 's/^ *Candidate: *//p'); [ -n "$c" ] && [ "$c" != "(none)" ]; }
+          for p in libdpdk-dev dpdk-dev "$hs"; do echo "== apt-cache policy $p"; apt-cache policy "$p"; done
+          pkgs="$APT_BASE"
+          if avail "$hs"; then
+            pkgs="$pkgs $hs"
+          else
+            echo "::notice title=keyword engine::$hs 在 $(dpkg --print-architecture) 上不可用，构建回退到内置关键字引擎"
+          fi
+          if [ "$CC" = clang ]; then pkgs="$pkgs clang"; fi
+          sudo apt-get install -y -q --no-install-recommends $pkgs
+
+      - name: Show toolchain
+        run: |
+          "$CC" --version | sed -n 1p
+          cmake --version | sed -n 1p
+          echo "libdpdk $(pkg-config --modversion libdpdk)"
+          echo "libhs $(pkg-config --modversion libhs 2>/dev/null || echo 'not found (builtin keyword engine)')"
+          echo "cpus $(nproc)"; free -h | sed -n 1,2p
+          # DPDK 单元测试用无大页模式，运行时目录放在 /dev/shm（见 tests/test_env.h）
+          df -h /dev/shm && test -w /dev/shm
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          # 找不到 DPDK 时 CMake 只编译不依赖 DPDK 的部分，CI 里要报错而不是悄悄少测
+          grep -q '^DPDK_FOUND:INTERNAL=1' build/CMakeCache.txt \
+            || { pkg-config --print-errors --cflags libdpdk; echo "::error::CMake did not find libdpdk"; exit 1; }
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure --timeout 600
+
+      - name: Backtrace of crashed tests
+        if: failure()
+        run: |
+          sudo apt-get install -y -q --no-install-recommends gdb > /dev/null
+          for t in $(sed -n 's/^.*- \(test_[a-z_]*\) (SEGFAULT).*$/\1/p' build/Testing/Temporary/LastTest.log | sort -u); do
+            echo "== $t"
+            gdb -q -batch -ex run -ex bt -ex 'info registers pc' "build/$t" 2>&1 | tail -40
+          done
+          grep -h "SEGFAULT\|Child aborted" build/Testing/Temporary/LastTest.log || true
+          for t in build/test_*; do
+            [ -x "$t" ] || continue
+            if ! "$t" > /dev/null 2>&1; then
+              echo "== gdb $t"; gdb -q -batch -ex run -ex bt "$t" 2>&1 | tail -30
+            fi
+          done
+
+      - name: Check example configuration
+        run: |
+          if [ ! -x build/dfwd ]; then echo "dfwd not built, skipped"; exit 0; fi
+          # 示例配置用 token_env 引用环境变量，这里给不同的占位值（不是密钥）
+          DFWD_ADMIN_TOKEN=ci-admin-0000 DFWD_TOKEN_USER0=ci-user0-0000 DFWD_TOKEN_USER1=ci-user1-0000 \
+          DFWD_TOKEN_USER2=ci-user2-0000 DFWD_TOKEN_USER3=ci-user3-0000 \
+            ./build/dfwd -c conf/dfwd.example.json --check
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-log-${{ matrix.arch }}-${{ matrix.cc }}
+          path: build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- ASan + UBSan
+  sanitize:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: clang
+      # EAL 初始化有已知的“泄漏”（进程级全局分配），关掉泄漏检测；其他检查保持默认（出错即退出）
+      ASAN_OPTIONS: detect_leaks=0
+      UBSAN_OPTIONS: print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          avail() { c=$(apt-cache policy "$1" | sed -n 's/^ *Candidate: *//p'); [ -n "$c" ] && [ "$c" != "(none)" ]; }
+          apt-cache policy libhyperscan-dev
+          pkgs="$APT_BASE clang"
+          if avail libhyperscan-dev; then pkgs="$pkgs libhyperscan-dev"; fi
+          sudo apt-get install -y -q --no-install-recommends $pkgs
+          clang --version | sed -n 1p
+          df -h /dev/shm && test -w /dev/shm
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDF_SANITIZE=ON
+          grep -q '^DPDK_FOUND:INTERNAL=1' build/CMakeCache.txt \
+            || { pkg-config --print-errors --cflags libdpdk; echo "::error::CMake did not find libdpdk"; exit 1; }
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Unit tests under ASan/UBSan
+        run: ctest --test-dir build --output-on-failure --timeout 1200
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-log-sanitize
+          path: build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- libFuzzer
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: clang
+      UBSAN_OPTIONS: print_stacktrace=1
+      FUZZ_SECONDS: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          # fuzz 目标只链接不依赖 DPDK 的核心库，不装 DPDK
+          sudo apt-get install -y -q --no-install-recommends cmake ninja-build pkg-config clang python3
+          clang --version | sed -n 1p
+
+      - name: Configure and build fuzz targets
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DDF_FUZZ=ON -DDF_SANITIZE=ON
+          targets=""
+          for f in fuzz_parse fuzz_proto fuzz_json fuzz_http; do
+            if [ -f "tests/$f.c" ]; then targets="$targets $f"; else echo "tests/$f.c not present, skipped"; fi
+          done
+          if [ -z "$targets" ]; then echo "no fuzz targets"; exit 1; fi
+          echo "FUZZ_TARGETS=$targets" >> "$GITHUB_ENV"
+          cmake --build build --target $targets
+
+      - name: Seed corpus
+        run: python3 tests/e2e/gen_pcap.py --seed-dir build/fuzz-seeds
+
+      - name: Run fuzzers
+        run: |
+          set +e
+          mkdir -p build/fuzz-crashes
+          status=0
+          for f in $FUZZ_TARGETS; do
+            mkdir -p "build/fuzz-corpus/$f" "build/fuzz-seeds/$f"
+            echo "::group::$f (${FUZZ_SECONDS}s)"
+            # 第一个目录是工作语料（新样本写这里），第二个是只读种子
+            if "./build/$f" -max_total_time="$FUZZ_SECONDS" -max_len=4096 -timeout=25 -rss_limit_mb=2048 \
+                 -print_final_stats=1 -artifact_prefix="build/fuzz-crashes/$f-" \
+                 "build/fuzz-corpus/$f" "build/fuzz-seeds/$f"; then
+              echo "::endgroup::"
+              echo "$f: no crash"
+            else
+              echo "::endgroup::"
+              echo "::error title=fuzz $f::libFuzzer reported a crash, timeout or leak; see the fuzz-crashes artifact"
+              status=1
+            fi
+          done
+          ls -l build/fuzz-crashes
+          exit $status
+
+      - name: Upload crash inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: build/fuzz-crashes/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- 端到端（DPDK pcap 虚拟网卡）
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          avail() { c=$(apt-cache policy "$1" | sed -n 's/^ *Candidate: *//p'); [ -n "$c" ] && [ "$c" != "(none)" ]; }
+          for p in libhyperscan-dev librte-net-pcap24; do echo "== apt-cache policy $p"; apt-cache policy "$p"; done
+          pkgs="$APT_BASE"
+          # pcap PMD 一般随 libdpdk-dev 装上；单独列出，确保 net_pcap 虚拟设备可用
+          for p in libhyperscan-dev librte-net-pcap24; do
+            if avail "$p"; then pkgs="$pkgs $p"; fi
+          done
+          sudo apt-get install -y -q --no-install-recommends $pkgs
+          ls /usr/lib/*/dpdk/pmds-*/ 2>/dev/null | grep -i pcap \
+            || echo "::warning title=e2e::librte_net_pcap not found in the DPDK PMD directory"
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          grep -q '^DPDK_FOUND:INTERNAL=1' build/CMakeCache.txt \
+            || { pkg-config --print-errors --cflags libdpdk; echo "::error::CMake did not find libdpdk"; exit 1; }
+          cmake --build build
+
+      - name: Self-test of the e2e checker
+        run: bash tests/e2e/run_e2e.sh --selftest -w build/e2e-selftest
+
+      - name: End-to-end test
+        run: |
+          rc=0
+          bash tests/e2e/run_e2e.sh -b build -w build/e2e || rc=$?
+          if [ "$rc" -eq 77 ]; then
+            echo "::notice title=e2e::skipped: build/dfwd was not built"
+            echo "### e2e: skipped (dfwd not built)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -f build/e2e/check.txt ]; then
+            { echo '### e2e'; echo '```'; cat build/e2e/check.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Control-plane CLI session (all dfctl commands against a live dfwd)
+        run: |
+          rc=0
+          bash tests/e2e/dfctl_session.sh build || rc=$?
+          if [ "$rc" = 77 ]; then echo "::notice title=dfctl::skipped (dfwd or dfctl not built)"; exit 0; fi
+          exit $rc
+
+      - name: Upload e2e work directory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e
+          path: |
+            build/e2e/
+            !build/e2e/run/
+            !build/e2e/.hdr-*
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- 性能冒烟（只记录数据）
+  bench-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # 只记录数据，不设阈值；dfbench 本身出错也不阻塞合并
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          avail() { c=$(apt-cache policy "$1" | sed -n 's/^ *Candidate: *//p'); [ -n "$c" ] && [ "$c" != "(none)" ]; }
+          apt-cache policy libhyperscan-dev
+          pkgs="$APT_BASE"
+          if avail libhyperscan-dev; then pkgs="$pkgs libhyperscan-dev"; fi
+          sudo apt-get install -y -q --no-install-recommends $pkgs
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          grep -E '^(DPDK|HS)_FOUND:INTERNAL' build/CMakeCache.txt
+          cmake --build build
+
+      - name: Run dfbench
+        run: |
+          set +e
+          out=build/bench
+          mkdir -p "$out"
+          if [ ! -x build/dfbench ]; then
+            echo "::notice title=bench::skipped: build/dfbench was not built"
+            echo "### bench-smoke: skipped (dfbench not built)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          { lscpu | grep -E 'Model name|^CPU\(s\)|Thread|NUMA node\(s\)' || true
+            echo "libdpdk $(pkg-config --modversion libdpdk)"
+            echo "libhs $(pkg-config --modversion libhs 2>/dev/null || echo 'not found')"; } > "$out/machine.txt"
+          ./build/dfbench --help > "$out/help.txt" 2>&1
+          # 小规模：规则按需求容量的 1%，10 万条流，每个测量窗口 3 秒（默认 3 个窗口取中位数）
+          opts="--scale 0.01 --flows 100000 --seconds 3"
+          grep -q -- '--json' "$out/help.txt" && json=1 || json=0
+          if grep -q -- '--engine' "$out/help.txt"; then
+            engines="builtin"
+            grep -q '^HS_FOUND:INTERNAL=1' build/CMakeCache.txt && engines="hyperscan builtin"
+          else
+            engines="default"
+            echo "::notice title=bench::dfbench has no --engine option, running once"
+          fi
+          status=0
+          for e in $engines; do
+            args="$opts"
+            [ "$e" != default ] && args="$args --engine $e"
+            echo "== dfbench $args" > "$out/bench-$e.txt"
+            if [ "$json" = 1 ]; then
+              ./build/dfbench $args --json > "$out/bench-$e.json" 2>> "$out/bench-$e.txt" || status=1
+            else
+              ./build/dfbench $args >> "$out/bench-$e.txt" 2>&1 || status=1
+            fi
+            cat "$out/bench-$e.txt"
+          done
+          # 满配（单用户，需求规格的全部规则容量），100 万条流；再单独测关键字引擎的每包开销
+          for e in $engines; do
+            [ "$e" = default ] && continue
+            echo "== dfbench full scale --engine $e" > "$out/full-$e.txt"
+            ./build/dfbench --scale 1.0 --flows 1000000 --seconds 4 --repeat 3 --engine $e >> "$out/full-$e.txt" 2>&1 || status=1
+            echo "== keyword only --engine $e" >> "$out/full-$e.txt"
+            ./build/dfbench --scale 1.0 --flows 1000000 --seconds 3 --repeat 1 --engine $e \
+              --skip-rules exact4,exact6,mask,host,url,sni,combo --micro >> "$out/full-$e.txt" 2>&1 || status=1
+            grep -vE '^EAL|^TELEMETRY|window [0-9]' "$out/full-$e.txt" | tail -60
+          done
+          # 4 个用户满配（Hyperscan）：规则各自独立，关键字库合并
+          if grep -q '^HS_FOUND:INTERNAL=1' build/CMakeCache.txt; then
+            echo "== dfbench 4 users full scale --engine hyperscan" > "$out/full4-hyperscan.txt"
+            ./build/dfbench --users 4 --scale 1.0 --flows 1000000 --seconds 4 --repeat 3 --engine hyperscan \
+              --max-rss 14000 >> "$out/full4-hyperscan.txt" 2>&1 || status=1
+            grep -vE '^EAL|^TELEMETRY|window [0-9]' "$out/full4-hyperscan.txt" | tail -40
+          fi
+          { echo '### bench-smoke（只记录，不设阈值）'; echo '```'; cat "$out/machine.txt"
+            for e in $engines; do cat "$out/bench-$e.txt"; done
+            for e in $engines; do [ -f "$out/full-$e.txt" ] && grep -vE '^EAL|^TELEMETRY|window [0-9]' "$out/full-$e.txt"; done
+            [ -f "$out/full4-hyperscan.txt" ] && grep -vE '^EAL|^TELEMETRY|window [0-9]' "$out/full4-hyperscan.txt"
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+      - name: Upload bench output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-smoke
+          path: build/bench/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- 打包：CPack DEB/RPM/TGZ，安装 DEB 后验证
+  package-deb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          avail() { c=$(apt-cache policy "$1" | sed -n 's/^ *Candidate: *//p'); [ -n "$c" ] && [ "$c" != "(none)" ]; }
+          # rpm：CPack 的 RPM 生成器要 rpmbuild；dpkg-dev：dpkg-shlibdeps 生成 Depends
+          pkgs="$APT_BASE rpm dpkg-dev"
+          # systemd-dev 提供 systemd.pc，CMake 从 pkg-config 取单元目录
+          for p in libhyperscan-dev systemd-dev; do
+            if avail "$p"; then pkgs="$pkgs $p"; fi
+          done
+          sudo apt-get install -y -q --no-install-recommends $pkgs
+          rpmbuild --version
+          systemd-analyze --version | sed -n 1p
+
+      - name: Configure (Release, prefix /usr)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          grep -q '^DPDK_FOUND:INTERNAL=1' build/CMakeCache.txt \
+            || { pkg-config --print-errors --cflags libdpdk; echo "::error::CMake did not find libdpdk"; exit 1; }
+          [ -f build/CPackConfig.cmake ] || { echo "::error::CPack is not configured (dfwd not built?)"; exit 1; }
+          grep -E '^(DF_INSTALL_[A-Z]*|DF_SYSTEMD_UNITDIR|DF_CONFDIR|CMAKE_INSTALL_PREFIX):' build/CMakeCache.txt
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Build packages (DEB, RPM, TGZ)
+        run: |
+          set -euo pipefail
+          cd build
+          for g in DEB RPM TGZ; do cpack -G "$g" -B "$PWD/pkg"; done
+          ls -l pkg/*.deb pkg/*.rpm pkg/*.tar.gz
+
+      - name: Inspect packages
+        run: |
+          set -euo pipefail
+          cd build/pkg
+          deb=$(ls dfwd_*.deb); rpm=$(ls dfwd-*.rpm); tgz=$(ls dfwd-*.tar.gz)
+          echo "== $deb"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          dpkg-deb --field "$deb" Depends | grep 'librte-eal' > /dev/null \
+            || { echo "::error::DEB Depends does not list the DPDK libraries (dpkg-shlibdeps)"; exit 1; }
+          dpkg-deb --info "$deb" conffiles | grep -x /etc/dfwd/dfwd.json > /dev/null \
+            || { echo "::error::/etc/dfwd/dfwd.json is not a DEB conffile"; exit 1; }
+          echo "== $rpm"
+          rpm -qpi "$rpm"
+          rpm -qplv "$rpm"
+          echo "== RPM requires"
+          rpm -qpR "$rpm"
+          echo "== RPM scripts"
+          rpm -qp --scripts "$rpm"
+          rpm -qp --qf '[%{FILENAMES} %{FILEFLAGS:fflags}\n]' "$rpm" | grep -x '/etc/dfwd/dfwd.json cn' > /dev/null \
+            || { echo "::error::/etc/dfwd/dfwd.json is not %config(noreplace) in the RPM"; exit 1; }
+          rpm -qpR "$rpm" | grep '^librte_eal' > /dev/null \
+            || echo "::warning title=package-deb::the CPack RPM has no automatic librte_* dependencies"
+          echo "== $tgz"
+          tar -tzvf "$tgz"
+
+      - name: Install the DEB and check the installation
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q --no-install-recommends "$PWD"/build/pkg/dfwd_*.deb
+          ver=$(sed -n 's/^project(tap VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)
+          out=$(dfwd -V)
+          [ "$out" = "dfwd $ver" ] || { echo "::error::dfwd -V printed '$out', expected 'dfwd $ver'"; exit 1; }
+          # 首次安装生成的 token：0600 root:root，5 个不同的 48 位十六进制值（不打印 token 本身）
+          tok=/etc/dfwd/tokens.env
+          mode=$(sudo stat -c '%a %U:%G' "$tok")
+          [ "$mode" = "600 root:root" ] || { echo "::error::$tok is '$mode', expected '600 root:root'"; exit 1; }
+          n=$(sudo grep -cE '^DFWD_(ADMIN_TOKEN|TOKEN_USER[0-3])=[0-9a-f]{48}$' "$tok" || true)
+          u=$(sudo sed -n 's/^DFWD_[A-Z0-9_]*=//p' "$tok" | sort -u | wc -l)
+          [ "$n" = 5 ] && [ "$u" = 5 ] || { echo "::error::$tok: $n well-formed tokens, $u distinct values (expected 5 and 5)"; exit 1; }
+          # 再在两个临时根目录各生成一次：三次共 15 个 token 互不相同
+          for r in r1 r2; do DFWD_ROOT="$RUNNER_TEMP/$r" /usr/libexec/dfwd/dfwd-setup > /dev/null; done
+          all=$( { sudo sed -n 's/^DFWD_[A-Z0-9_]*=//p' "$tok"; cat "$RUNNER_TEMP"/r1/etc/dfwd/tokens.env "$RUNNER_TEMP"/r2/etc/dfwd/tokens.env | sed -n 's/^DFWD_[A-Z0-9_]*=//p'; } | sort -u | wc -l)
+          [ "$all" = 15 ] || { echo "::error::tokens are not random: $all distinct values in 3 runs (expected 15)"; exit 1; }
+          mode=$(sudo stat -c '%a %U' /var/lib/dfwd)
+          [ "$mode" = "700 root" ] || { echo "::error::/var/lib/dfwd is '$mode', expected '700 root'"; exit 1; }
+          mode=$(stat -c '%a' /etc/dfwd/dfwd.json)
+          [ "$mode" = 640 ] || { echo "::error::/etc/dfwd/dfwd.json has mode $mode, expected 640"; exit 1; }
+          dpkg-query -W -f='${Conffiles}\n' dfwd | grep ' /etc/dfwd/dfwd.json ' > /dev/null \
+            || { echo "::error::dpkg does not track /etc/dfwd/dfwd.json as a conffile"; exit 1; }
+          # 默认不启用、不启动
+          state=$(systemctl is-enabled dfwd.service || true)
+          [ "$state" = disabled ] || { echo "::error::dfwd.service is '$state' after installation, expected 'disabled'"; exit 1; }
+          if systemctl is-active --quiet dfwd.service; then echo "::error::the installation started dfwd.service"; exit 1; fi
+          systemd-analyze verify --recursive-errors=no --man=no /usr/lib/systemd/system/dfwd.service
+          # 默认配置 + tokens.env 通过校验（--check 不初始化 EAL）
+          sudo sh -c 'set -a; . /etc/dfwd/tokens.env; set +a; exec /usr/bin/dfwd -c /etc/dfwd/dfwd.json --check'
+
+      - name: Run dfwd under systemd (net_null ports, no hugepages)
+        run: |
+          set -euo pipefail
+          # 测试配置 = conf/dfwd.vdev.json，token 改从 tokens.env 读取，持久化到 /var/lib/dfwd
+          python3 - "$RUNNER_TEMP/dfwd.json" <<'EOF'
+          import json, sys
+          c = json.load(open("conf/dfwd.vdev.json"))
+          c["mgmt"].pop("admin_token", None)
+          c["mgmt"].update(admin_token_env="DFWD_ADMIN_TOKEN", listen="127.0.0.1:18091", data_dir="/var/lib/dfwd")
+          c["users"] = [{"name": "user%d" % i, "token_env": "DFWD_TOKEN_USER%d" % i} for i in range(2)]
+          c["netflow"]["enabled"] = False
+          json.dump(c, open(sys.argv[1], "w"), indent=1)
+          EOF
+          sudo install -m 0640 "$RUNNER_TEMP/dfwd.json" /etc/dfwd/dfwd.json
+          sudo systemctl start dfwd.service
+          ok=0
+          for _ in $(seq 1 100); do
+            if sudo sh -c 'set -a; . /etc/dfwd/tokens.env; DFCTL_TOKEN=$DFWD_ADMIN_TOKEN exec dfctl -s 127.0.0.1:18091 -T 2 status' \
+                 > "$RUNNER_TEMP/status.json" 2> /dev/null; then ok=1; break; fi
+            sleep 0.2
+          done
+          systemctl status dfwd.service --no-pager || true
+          if [ "$ok" != 1 ]; then
+            echo "::error::dfwd.service did not answer on 127.0.0.1:18091"
+            sudo journalctl -u dfwd.service --no-pager -n 100
+            exit 1
+          fi
+          ver=$(sed -n 's/^project(tap VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); sys.exit(0 if d.get("version") == sys.argv[2] else 1)' \
+            "$RUNNER_TEMP/status.json" "$ver" || { echo "::error::GET /api/v1/status did not report version $ver"; exit 1; }
+          sudo test -d /run/dfwd || { echo "::error::RuntimeDirectory /run/dfwd is missing"; exit 1; }
+          sudo test -f /var/lib/dfwd/user0.journal || { echo "::error::no journal in /var/lib/dfwd (StateDirectory/data_dir)"; exit 1; }
+          echo "dfwd.service is running: REST answers, /run/dfwd and /var/lib/dfwd/user0.journal exist"
+
+      - name: Reinstall keeps the modified configuration and the running service
+        run: |
+          set -euo pipefail
+          # 上一步已换成测试配置；单独运行这一步时先改一处
+          if sudo cmp -s /etc/dfwd/dfwd.json /usr/share/dfwd/dfwd.example.json; then
+            sudo sed -i 's/"device_id": 1,/"device_id": 2,/' /etc/dfwd/dfwd.json
+          fi
+          before=$(sudo sha256sum /etc/dfwd/dfwd.json /etc/dfwd/tokens.env)
+          pid=$(systemctl show -p MainPID --value dfwd.service)
+          sudo dpkg -i "$PWD"/build/pkg/dfwd_*.deb
+          after=$(sudo sha256sum /etc/dfwd/dfwd.json /etc/dfwd/tokens.env)
+          [ "$before" = "$after" ] || { echo "::error::reinstalling the DEB changed /etc/dfwd/dfwd.json or tokens.env"; exit 1; }
+          now=$(systemctl show -p MainPID --value dfwd.service)
+          [ "$pid" = "$now" ] || { echo "::error::reinstalling the DEB restarted dfwd ($pid -> $now)"; exit 1; }
+
+      - name: Remove stops dfwd and keeps configuration and data, purge deletes them
+        run: |
+          set -euo pipefail
+          sudo dpkg -r dfwd
+          if systemctl is-active --quiet dfwd.service || pgrep -x dfwd > /dev/null; then
+            echo "::error::dfwd is still running after dpkg -r"; exit 1
+          fi
+          st=$(dpkg-query -W -f='${Status}' dfwd)
+          [ "$st" = "deinstall ok config-files" ] || { echo "::error::dpkg status after -r is '$st'"; exit 1; }
+          for f in /etc/dfwd/dfwd.json /etc/dfwd/tokens.env /var/lib/dfwd; do
+            sudo test -e "$f" || { echo "::error::dpkg -r removed $f"; exit 1; }
+          done
+          sudo dpkg -P dfwd
+          for f in /etc/dfwd /var/lib/dfwd; do
+            if sudo test -e "$f"; then echo "::error::dpkg -P left $f"; exit 1; fi
+          done
+          echo "remove kept /etc/dfwd and /var/lib/dfwd; purge deleted them"
+
+      - name: dfwd journal
+        if: failure()
+        run: sudo journalctl -u dfwd.service --no-pager -n 200 || true
+
+      - name: Upload packages
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-cpack
+          path: |
+            build/pkg/*.deb
+            build/pkg/*.rpm
+            build/pkg/*.tar.gz
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------- 打包：原生 RPM spec（容器里 rpmbuild）
+  package-rpm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      # 依次尝试：镜像没有 dpdk-devel >= 23.11 或缺构建依赖时（脚本退出码 3）换下一个，全都不行则失败
+      RPM_IMAGES: openeuler/openeuler:24.03-lts fedora:40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Source tarball (git archive)
+        run: |
+          set -euo pipefail
+          ver=$(sed -n 's/^project(tap VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)
+          spec_ver=$(sed -n 's/^Version: *//p' packaging/rpm/dfwd.spec)
+          [ -n "$ver" ] && [ "$ver" = "$spec_ver" ] \
+            || { echo "::error::packaging/rpm/dfwd.spec Version '$spec_ver' differs from the CMake project version '$ver'"; exit 1; }
+          mkdir -p build/rpm/SOURCES
+          git archive --format=tar.gz --prefix="tap-$ver/" -o "build/rpm/SOURCES/tap-$ver.tar.gz" HEAD
+          tar -tzf "build/rpm/SOURCES/tap-$ver.tar.gz" | grep -x "tap-$ver/packaging/rpm/dfwd.spec" > /dev/null
+          echo "VER=$ver" >> "$GITHUB_ENV"
+
+      - name: Build, install and check the RPM in a container
+        run: |
+          set -uo pipefail
+          for img in $RPM_IMAGES; do
+            echo "::group::$img"
+            rc=0
+            docker run --rm --cap-add SYS_NICE --ulimit memlock=-1:-1 --shm-size 2g \
+              -v "$PWD:/src" -w /src -e VER="$VER" "$img" bash packaging/ci/rpm-container.sh || rc=$?
+            echo "::endgroup::"
+            case $rc in
+              0) echo "### package-rpm: built and checked on $img" >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+              3) echo "::warning title=package-rpm::$img cannot build dfwd (dpdk-devel >= 23.11 or a build dependency is missing), trying the next image" ;;
+              *) echo "::error title=package-rpm::build, installation or checks failed on $img (exit $rc)"; exit "$rc" ;;
+            esac
+          done
+          echo "::error title=package-rpm::no image in '$RPM_IMAGES' provides the build dependencies (dpdk-devel >= 23.11)"
+          exit 1
+
+      - name: Upload RPMs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-rpm-native
+          path: |
+            build/rpm/RPMS/
+            build/rpm/SRPMS/
+          if-no-files-found: warn

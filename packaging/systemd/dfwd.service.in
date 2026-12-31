@@ -1,0 +1,61 @@
+# dfwd systemd 单元，由 CMake 从 packaging/systemd/dfwd.service.in 生成。
+# 本地修改用 "systemctl edit dfwd"（写在 /etc/systemd/system/dfwd.service.d/ 下），
+# 不要直接改这个文件：升级软件包时会被替换。
+[Unit]
+Description=dfwd traffic distribution data plane (DPDK)
+Documentation=file:@DF_DOCDIR@/README.packaging.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# mgmt.admin_token_env、users[].token_env 引用的 token（安装软件包时由 dfwd-setup 生成）。
+# "-"：文件不存在不算错，由下面的 --check 报告缺哪个环境变量。
+EnvironmentFile=-@DF_CONFDIR@/tokens.env
+# 只校验配置、不初始化 EAL；出错时 journalctl -u dfwd 里有带字段路径的错误信息
+ExecStartPre=@DF_BINDIR@/dfwd -c @DF_CONFDIR@/dfwd.json --check
+ExecStart=@DF_BINDIR@/dfwd -c @DF_CONFDIR@/dfwd.json
+# dfwd 收到 SIGTERM 后停止 worker、关闭端口并以 0 退出；崩溃或被杀后 3 秒拉起，
+# 启动时先回放 mgmt.data_dir 下的日志恢复规则，再开始收包
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# DPDK 运行时目录：systemd 创建 /run/dfwd 并设置 RUNTIME_DIRECTORY，DPDK 使用 /run/dfwd/dpdk/<file-prefix>
+RuntimeDirectory=dfwd
+RuntimeDirectoryMode=0700
+# /var/lib/dfwd，即默认配置的 mgmt.data_dir（规则持久化日志）
+StateDirectory=dfwd
+StateDirectoryMode=0700
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+# 沙箱：只用不影响 DPDK 的选项。大页（/dev/hugepages 或 /mnt/huge 等 hugetlbfs 挂载点）、
+# /dev/vfio、sysfs（/sys/bus/pci、/sys/kernel/mm/hugepages）、/proc/self/pagemap、主机网络都保持可用。
+NoNewPrivileges=yes
+# 新建文件默认只有 root 可读（规则日志本来就是 0600，大页文件和运行时目录也只给 root 用）
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+# /usr、/boot、/efi、/etc 只读：dfwd 只写 mgmt.data_dir 和运行时目录（data_dir 不能放在这些目录下）
+ProtectSystem=full
+ProtectControlGroups=yes
+# 故意没有加的选项：
+#   ProtectSystem=strict      整个文件系统只读，/mnt/huge 这类 hugetlbfs 挂载点和 /var/lib/dfwd
+#                             以外的 data_dir 都不能写
+#   PrivateDevices=、DevicePolicy=、DeviceAllow=、ProtectClock=
+#                             设备白名单会挡住 /dev/vfio/*（ProtectClock= 会隐式加白名单）
+#   ProtectKernelTunables=    /sys 变成只读，部分 PMD 和 vfio/uio 驱动要写 sysfs
+#   PrivateNetwork=、RestrictAddressFamilies=、IPAddressDeny=
+#                             REST 接口、NetFlow 导出要用主机网络
+#   User=、DynamicUser=、CapabilityBoundingSet=
+#                             vfio、大页、/proc/self/pagemap 需要 root（CAP_SYS_ADMIN、CAP_IPC_LOCK、
+#                             CAP_SYS_RAWIO 等）
+#   SystemCallFilter=、MemoryDenyWriteExecute=、LockPersonality=、RestrictSUIDSGID=
+#                             基于 seccomp，每个 lcore 的每次系统调用都要过滤，还要跟着 DPDK 的
+#                             ioctl/mmap 用法调整
+#   ProtectKernelModules=、ProtectProc=
+#                             没有必要，也没有在 vfio-pci 环境验证过
+
+[Install]
+WantedBy=multi-user.target

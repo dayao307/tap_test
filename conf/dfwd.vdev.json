@@ -1,0 +1,62 @@
+{
+  "eal": ["-l", "0-3", "--no-huge", "-m", "2048", "--no-pci", "--no-shconf", "--no-telemetry",
+          "--vdev=net_null0", "--vdev=net_null1", "--vdev=net_null2"],
+  "device_id": 7,
+  "slot_id": 3,
+  "match_layer": "inner",
+  "rx_mode": "direct",
+  "dispatch_hash": "5tuple",
+  "vxlan_ports": [4789],
+  "ports": [
+    {"name": "in0",  "dev": "net_null0", "rx": true,  "tx": false, "mtu": 1500},
+    {"name": "out0", "dev": "net_null1", "rx": false, "tx": true,  "mtu": 1500},
+    {"name": "out1", "dev": "net_null2", "rx": false, "tx": true,  "mtu": 1500}
+  ],
+  "port_groups": [
+    {"name": "lb", "members": ["out0", "out1"]}
+  ],
+  "workers": "",
+  "dispatchers": "",
+  "rx_desc": 1024,
+  "tx_desc": 1024,
+  "burst": 32,
+  "mbufs_per_socket": 32768,
+  "mbuf_data_room": 2176,
+  "ring_size": 4096,
+  "flow": {
+    "capacity": 65536,
+    "tcp_timeout": 300,
+    "tcp_close_timeout": 10,
+    "udp_timeout": 60,
+    "on_full": "evict",
+    "reasm_bufs": 64
+  },
+  "info_max_pkts": 4,
+  "dynamic_timeout": 300,
+  "session_dmac_oui": "02:00:5e",
+  "stats_all_hits": true,
+  "keyword_engine": "auto",
+  "acl_max_size_mb": 0,
+  "limits": {
+    "exact4": 10000, "exact6": 10000, "mask": 1000, "keyword": 100,
+    "host": 1000, "url": 1000, "sni": 1000, "combo": 100
+  },
+  "netflow": {
+    "enabled": true,
+    "version": 9,
+    "collectors": ["127.0.0.1:2055"],
+    "active_timeout": 60,
+    "source_id": 1,
+    "template_interval": 60
+  },
+  "mgmt": {
+    "listen": "127.0.0.1:18082",
+    "admin_token": "vdev-admin-token",
+    "data_dir": "build/vdev-data",
+    "max_body_mb": 16
+  },
+  "users": [
+    {"name": "user0", "token": "vdev-user0-token"},
+    {"name": "user1", "token": "vdev-user1-token"}
+  ]
+}

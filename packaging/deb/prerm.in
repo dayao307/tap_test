@@ -1,0 +1,20 @@
+#!/bin/sh
+# dfwd 软件包 prerm（由 CMake 从 packaging/deb/prerm.in 生成）。
+# 卸载前停止服务（运行中或处于自动重启等待中都停）。升级时不停：新程序装好后由管理员重启。
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ] && command -v systemctl > /dev/null 2>&1; then
+            systemctl stop dfwd.service || echo "dfwd: warning: 'systemctl stop dfwd.service' failed" >&2
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        ;;
+    *)
+        echo "prerm called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0
