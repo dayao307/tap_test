@@ -178,3 +178,7 @@ if(DF_FUZZ)
     endif()
   endforeach()
 endif()
+
+# ---------------- 安装规则与打包（packaging/install.cmake，见 packaging/README.md） ----------------
+# 放在最后：只安装上面已经定义的目标
+include(${CMAKE_CURRENT_SOURCE_DIR}/packaging/install.cmake)

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 /*
- * 配置持久化日志：每个用户一个文件 <data_dir>/user<N>.journal，每行一个 JSON 操作。
+ * 配置持久化日志：每个用户一个文件 <data_dir>/user<N>.journal，系统级设置一个文件
+ * <data_dir>/system.journal，每行一个 JSON 操作。
  * 追加后 fdatasync；压缩时写临时文件、fsync、rename 覆盖。只在控制线程使用，不加锁。
  * 本模块只管文件，行内容的格式由 df_api.c 负责。
  */
@@ -16,6 +17,8 @@ struct df_journal;
 
 /* 打开（不存在则创建）<dir>/user<user>.journal；文件末尾残缺的一行会先补上换行 */
 struct df_journal *df_journal_open(const char *dir, unsigned user, struct df_err *e);
+/* 同上，文件名为 <dir>/<name>.journal（系统级设置用 "system"）；name 不能含 '/' */
+struct df_journal *df_journal_open_name(const char *dir, const char *name, struct df_err *e);
 void df_journal_close(struct df_journal *j);
 const char *df_journal_path(const struct df_journal *j);
 uint64_t df_journal_size(const struct df_journal *j);

@@ -329,11 +329,238 @@ static void test_acl_differential(void)
         df_acl_free(ctx[k]);
 }
 
+/* ---------------- 分块 ACL：切块、按时间拆分、优先级调整、增量更新 ---------------- */
+
+enum { CR = 3000 };
+static struct df_mask_spec CSPEC[CR];
+static uint32_t CPRIO[CR];                 /* 当前优先级（真值），meta 与它一致 */
+static uint8_t CLIVE[CR];                  /* 规则在 set 里 */
+static struct df_rule_meta CMETA[CR + 1];
+
+static int keep_live(void *ctx, uint32_t ridx, const struct df_mask_spec *s)
+{
+    (void)ctx;
+    return ridx >= 1 && ridx <= CR && CLIVE[ridx - 1] && s == &CSPEC[ridx - 1];
+}
+
+/* 各类别的结果与线性扫描比较，返回不一致的报文数 */
+static unsigned chunked_check(struct df_acl_set *const *set, unsigned npkts)
+{
+    unsigned bad = 0;
+
+    for (unsigned t = 0; t < npkts; t++) {
+        struct pb p;
+        struct df_pkt_meta m;
+        uint32_t want = 0, wp = UINT32_MAX, got = 0;
+        unsigned kl[2], nk = 0;
+
+        rand_pkt(&p);
+        df_parse(p.b, (uint16_t)p.n, NULL, &m);
+        for (uint32_t i = 0; i < CR; i++)
+            if (CLIVE[i] && CPRIO[i] < wp && df_mask_match(&CSPEC[i], &m, 1, p.b)) {
+                wp = CPRIO[i];
+                want = i + 1;
+            }
+        if (m.key_inner.family == DF_AF_V4) {
+            kl[nk++] = DF_ACL_N4;
+            kl[nk++] = DF_ACL_W4;
+        } else if (m.key_inner.family == DF_AF_V6) {
+            kl[nk++] = DF_ACL_N6;
+            kl[nk++] = DF_ACL_W6;
+        } else {
+            kl[nk++] = DF_ACL_L2;
+        }
+        for (unsigned j = 0; j < nk; j++) {
+            uint8_t buf[DF_ACL_INBUF];
+            const uint8_t *d = buf;
+            uint32_t r = 0;
+            if (set[kl[j]] == NULL)
+                continue;
+            df_acl_fill(kl[j], &m, 1, p.b, buf);
+            df_acl_classify(set[kl[j]], &d, &r, 1, CMETA);
+            if (r && (got == 0 || CPRIO[r - 1] < CPRIO[got - 1]))
+                got = r;
+        }
+        if (got != want) {
+            if (bad < 3)
+                fprintf(stderr, "  pkt %u: acl=%u linear=%u\n", t, got, want);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+static void chunked_inputs(unsigned k, struct df_acl_in *in, uint32_t *n)
+{
+    *n = 0;
+    for (uint32_t i = 0; i < CR; i++)
+        if (CLIVE[i] && (df_acl_kinds_of(&CSPEC[i]) & (1u << k))) {
+            in[*n].ridx = i + 1;
+            in[*n].prio = CPRIO[i];
+            in[*n].s = &CSPEC[i];
+            (*n)++;
+        }
+}
+
+/* mode 0：切块 + 优先级调整；mode 1：再加增量更新；mode 2：极小的时间上限，强制按时间拆分 */
+static void chunked_round(int mode)
+{
+    static struct df_acl_in in[CR];
+    struct df_acl_set *set[DF_ACL_NK] = {0};
+    struct df_acl_stats st;
+    struct df_err e;
+    struct df_acl_batch *b;
+    int idx[DF_ACL_NK];
+    unsigned bad = 0;
+    uint32_t chunk = mode == 2 ? 400 : 60;
+
+    if (mode == 2)
+        df_acl_tune(3, 1);                 /* 1 ns：每块都超时，拆到 128 条以下 */
+    for (uint32_t i = 0; i < CR; i++) {
+        rand_rule(&CSPEC[i]);
+        CPRIO[i] = (uint32_t)(rnd() % 100000) * CR + i;
+        CMETA[i + 1].prio = CPRIO[i];
+        CLIVE[i] = 1;
+    }
+    b = df_acl_batch_new(0, SOCKET_ID_ANY, &e);
+    CHECK(b != NULL);
+    if (b == NULL)
+        return;
+    for (unsigned k = 0; k < DF_ACL_NK; k++) {
+        uint32_t n;
+        char nm[16];
+        chunked_inputs(k, in, &n);
+        snprintf(nm, sizeof(nm), "tc%u", k);
+        idx[k] = df_acl_batch_build(b, k, nm, in, n, k <= DF_ACL_N6 ? chunk : 4 * chunk, &e);
+        CHECK(idx[k] >= 0);
+    }
+    CHECK_EQ(df_acl_batch_run(b, &e), 0);
+    for (unsigned k = 0; k < DF_ACL_NK; k++)
+        CHECK_EQ(df_acl_batch_take(b, idx[k], &set[k]), 0);
+    df_acl_batch_free(b);
+    df_acl_get_stats(&st);
+    if (mode == 2) {
+        CHECK(st.splits > 0);
+        for (unsigned k = 0; k < DF_ACL_NK; k++)
+            for (uint32_t c = 0; set[k] && c < set[k]->n; c++) {
+                uint32_t nr;
+                uint64_t ns;
+                df_acl_chunk_info(set[k], c, &nr, &ns);
+                CHECK(nr < 128);
+            }
+    } else {
+        CHECK(set[DF_ACL_N4] && set[DF_ACL_N4]->n >= set[DF_ACL_N4]->nrules / chunk);
+    }
+    bad += chunked_check(set, 1500);
+
+    /* 优先级调整：只重编译成员优先级变了的块，其余块共享 */
+    for (int round = 0; round < 12; round++) {
+        struct df_acl_set *nset[DF_ACL_NK] = {0};
+        uint32_t nstale[DF_ACL_NK] = {0}, changes = round % 3 == 0 ? 40 : 1 + (uint32_t)(rnd() % 3);
+        for (uint32_t c = 0; c < changes; c++) {
+            uint32_t i = (uint32_t)(rnd() % CR);
+            CPRIO[i] = (uint32_t)(rnd() % 100000) * CR + i;
+            CMETA[i + 1].prio = CPRIO[i];
+        }
+        b = df_acl_batch_new(0, SOCKET_ID_ANY, &e);
+        for (unsigned k = 0; k < DF_ACL_NK; k++)
+            idx[k] = set[k] ? df_acl_batch_reprio(b, set[k], "tr", CMETA, &nstale[k], &e) : -1;
+        CHECK_EQ(df_acl_batch_run(b, &e), 0);
+        for (unsigned k = 0; k < DF_ACL_NK; k++) {
+            uint32_t shared = 0;
+            if (idx[k] < 0 || nstale[k] == 0) {
+                nset[k] = set[k];
+                continue;
+            }
+            CHECK_EQ(df_acl_batch_take(b, idx[k], &nset[k]), 0);
+            CHECK(nset[k] && nset[k]->n == set[k]->n);
+            for (uint32_t c = 0; nset[k] && c < nset[k]->n; c++)
+                shared += nset[k]->ctx[c] == set[k]->ctx[c];
+            CHECK_EQ(shared + nstale[k], set[k]->n);
+            df_acl_free(set[k]);           /* 共享的块还在新 set 里 */
+        }
+        df_acl_batch_free(b);
+        memcpy(set, nset, sizeof(set));
+        bad += chunked_check(set, 300);
+
+        if (mode != 1)
+            continue;
+        /* 增量更新：删掉几条、加回几条 */
+        b = df_acl_batch_new(0, SOCKET_ID_ANY, &e);
+        {
+            static struct df_acl_in add[DF_ACL_NK][64];
+            static uint8_t touched[CR];
+            uint32_t nadd[DF_ACL_NK] = {0}, nch[DF_ACL_NK] = {0};
+            memset(touched, 0, sizeof(touched));
+            for (uint32_t c = 0; c < 20; c++) {
+                uint32_t i = (uint32_t)(rnd() % CR);
+                if (touched[i])
+                    continue;
+                touched[i] = 1;
+                if (CLIVE[i]) {            /* 删除：keep 对它返回 0 */
+                    CLIVE[i] = 0;
+                    continue;
+                }
+                CLIVE[i] = 1;              /* 新增：不是旧 set 的成员，keep 不会问到它 */
+                for (unsigned k = 0; k < DF_ACL_NK; k++)
+                    if ((df_acl_kinds_of(&CSPEC[i]) & (1u << k)) && nadd[k] < 64) {
+                        add[k][nadd[k]].ridx = i + 1;
+                        add[k][nadd[k]].prio = CPRIO[i];
+                        add[k][nadd[k]].s = &CSPEC[i];
+                        nadd[k]++;
+                    }
+            }
+            for (unsigned k = 0; k < DF_ACL_NK; k++) {
+                idx[k] = df_acl_batch_update(b, k, set[k], "tu", keep_live, NULL, add[k], nadd[k], CMETA,
+                                             k <= DF_ACL_N6 ? chunk : 4 * chunk, &nch[k], &e);
+                CHECK(idx[k] >= 0);
+            }
+            CHECK_EQ(df_acl_batch_run(b, &e), 0);
+            for (unsigned k = 0; k < DF_ACL_NK; k++) {
+                struct df_acl_set *ns = NULL;
+                if (nch[k] == 0)
+                    continue;
+                CHECK_EQ(df_acl_batch_take(b, idx[k], &ns), 0);
+                df_acl_free(set[k]);
+                set[k] = ns;
+            }
+        }
+        df_acl_batch_free(b);
+        bad += chunked_check(set, 300);
+    }
+    CHECK_EQ(bad, 0);
+    df_acl_get_stats(&st);
+    {
+        uint32_t n = 0;
+        for (unsigned k = 0; k < DF_ACL_NK; k++)
+            n += set[k] ? set[k]->n : 0;
+        CHECK_EQ(st.live_ctx, n);
+        printf("  mode %d: chunks per kind", mode);
+        for (unsigned k = 0; k < DF_ACL_NK; k++)
+            printf(" %u", set[k] ? set[k]->n : 0);
+        printf("; live contexts %u\n", st.live_ctx);
+    }
+    for (unsigned k = 0; k < DF_ACL_NK; k++)
+        df_acl_free(set[k]);
+    df_acl_get_stats(&st);
+    CHECK_EQ(st.live_ctx, 0);
+    CHECK_EQ(st.live_chunks, 0);
+    df_acl_tune(0, 0);
+}
+
+static void test_acl_chunked(void)
+{
+    chunked_round(0);
+    chunked_round(1);
+    chunked_round(2);
+}
+
 int main(int argc, char **argv)
 {
     static const struct t_case tc[] = {
         {"exact", test_exact},
         {"acl_differential", test_acl_differential},
+        {"acl_chunked", test_acl_chunked},
     };
     (void)argc;
     if (test_eal_init(argv[0], NULL) < 0)

@@ -250,7 +250,7 @@ static int st_of(int rc)
 {
     switch (rc) {
     case -ENOENT: return 404;
-    case -EEXIST: case -ENOSPC: return 409;
+    case -EEXIST: case -ENOSPC: case -EBUSY: return 409;
     case -ENOMEM: return 500;
     default: return 400;
     }
@@ -747,6 +747,266 @@ static int op_prio(struct df_app *a, unsigned u, uint32_t *ids, uint32_t *prios,
         return 500;
     }
     return 0;
+}
+
+/* 修改前的规则定义（撤销用）：存规范化 JSON 文本，比 struct df_rule_in（组合规则约 9KB）小得多 */
+struct undo_ent {
+    char   *old;
+    uint8_t staged;        /* 修改进了暂存区（匹配条件变了），否则已经立即生效 */
+};
+
+static void undo_free(struct undo_ent *un, uint32_t n)
+{
+    for (uint32_t i = 0; un && i < n; i++)
+        free(un[i].old);
+    free(un);
+}
+
+/*
+ * 撤销已执行的修改（逆序）。立即生效的修改改回旧定义；暂存的修改：操作前用户没有其他暂存修改时
+ * 用回滚撤销（精确恢复），否则同样改回旧定义（规则会以 pending_update 状态保留一个与原定义
+ * 相同的暂存版本，提交或回滚后恢复原状）。返回没能撤销的条数。
+ */
+static uint32_t replace_undo(struct df_app *a, unsigned u, const struct undo_ent *un, uint32_t n, uint32_t pend0)
+{
+    struct df_names nm = df_app_names(a);
+    struct df_rule_in *r = malloc(sizeof(*r));
+    uint32_t failed = 0;
+    int staged = 0;
+
+    for (uint32_t k = n; k-- > 0;) {
+        struct df_err pe = {{0}};
+        struct df_jdoc *d;
+        char err[128];
+        int im;
+
+        if (un[k].staged && pend0 == 0) {
+            staged = 1;
+            continue;
+        }
+        d = un[k].old ? df_json_parse(un[k].old, strlen(un[k].old), err, sizeof(err)) : NULL;
+        if (r == NULL || d == NULL || df_rule_from_json(df_json_root(d), u, &nm, r, &pe) < 0 ||
+            df_store_replace(a->store, u, r, &im, &pe) < 0) {
+            DF_ERR("api: user %u: undoing a rule change failed: %s", u, pe.msg[0] ? pe.msg : "out of memory");
+            failed++;
+        }
+        df_json_free(d);
+    }
+    if (staged)
+        df_store_rollback(a->store, u);
+    free(r);
+    return failed;
+}
+
+/* 规则对象没有 "id" 时加上路径里的规则号：浅拷贝成员数组，成员内容仍指向原文档 */
+static const struct df_jval *with_id(const struct df_jval *v, uint32_t id, struct df_jval *obj,
+                                     struct df_jval **kids)
+{
+    struct df_jval *k = malloc(sizeof(*k) * (v->n + 1));
+
+    if (k == NULL)
+        return NULL;
+    if (v->n)
+        memcpy(k, v->u.kids, sizeof(*k) * v->n);
+    memset(&k[v->n], 0, sizeof(k[0]));
+    k[v->n].type = DF_JNUM;
+    k[v->n].is_int = 1;
+    k[v->n].inum = id;
+    k[v->n].u.num = (double)id;
+    k[v->n].key = "id";
+    *obj = *v;
+    obj->u.kids = k;
+    obj->n = v->n + 1;
+    *kids = k;
+    return obj;
+}
+
+/*
+ * 原地修改规则（df_store_replace）。v 为单个规则对象、规则数组或 {"rules":[...]}。
+ * path_id 非 0（PUT /rules/{id}）：v 必须是单个规则对象，"id" 可以省略，有的话必须与路径一致。
+ * REST：先全部解析并检查（存在、不在等待删除、类型不变、不重复），再逐条执行；中途失败时把已改的
+ * 改回去，返回带规则号的错误。undo_out 非空时把撤销信息交给调用方（提交失败时用）。
+ * 回放（rp 非空）：逐条尽力执行。jl 非空时写一行 {"op":"replace","rule(s)":...}（规范化 JSON）。
+ * *nrep 为修改的条数，*imm 为 1 表示全部已经生效（不需要提交）。
+ */
+static int op_replace(struct df_app *a, unsigned u, const struct df_jval *v, uint32_t path_id,
+                      struct rp_ctx *rp, struct df_jw *jl, struct undo_ent **undo_out, uint32_t *nrep,
+                      int *imm, struct df_err *e)
+{
+    struct df_names nm = df_app_names(a);
+    const struct df_jval *arr = NULL, *idv;
+    struct df_rule_in *r = NULL, *old = NULL;
+    struct undo_ent *undo = NULL;
+    struct df_jval obj, *kids = NULL;
+    uint32_t *ids = NULL, n, done = 0, pend0 = df_store_pending(a->store, u), x;
+    struct df_err pe;
+    int st = 0;
+
+    *nrep = 0;
+    *imm = 1;
+    if (undo_out)
+        *undo_out = NULL;
+    if (path_id) {
+        if (v->type != DF_JOBJ || df_json_get(v, "rules")) {
+            DF_ERRF(e, "body must be a single rule object (use PUT /api/v1/users/{u}/rules for a batch)");
+            return 400;
+        }
+        idv = df_json_get(v, "id");
+        if (idv && (jv_id(idv, &x) < 0 || x != path_id)) {
+            DF_ERRF(e, "\"id\" in the body does not match the rule id %u in the path", path_id);
+            return 400;
+        }
+        if (idv == NULL && (v = with_id(v, path_id, &obj, &kids)) == NULL) {
+            DF_ERRF(e, "out of memory");
+            return 500;
+        }
+    } else if (v->type == DF_JARR) {
+        arr = v;
+    } else if (v->type == DF_JOBJ && df_json_get(v, "rules")) {
+        arr = df_json_get(v, "rules");
+        if (arr->type != DF_JARR) {
+            DF_ERRF(e, "\"rules\" must be an array");
+            return 400;
+        }
+    } else if (v->type != DF_JOBJ) {
+        DF_ERRF(e, "body must be a rule object, an array of rules or {\"rules\":[...]}");
+        return 400;
+    }
+    n = arr ? arr->n : 1;
+    if (n == 0) {
+        DF_ERRF(e, "no rules in request");
+        return 400;
+    }
+#define RULE_AT(i) (arr ? &arr->u.kids[(i)] : v)
+    r = malloc(sizeof(*r));
+    old = malloc(sizeof(*old));
+    ids = malloc(sizeof(uint32_t) * n);
+    undo = rp ? NULL : calloc(n, sizeof(*undo));
+    if (r == NULL || old == NULL || ids == NULL || (rp == NULL && undo == NULL)) {
+        DF_ERRF(e, "out of memory");
+        st = 500;
+        goto out;
+    }
+    if (rp == NULL) {
+        /* 第一遍：全部解析、检查通过才开始修改 */
+        for (uint32_t i = 0; i < n; i++) {
+            uint8_t stt;
+
+            if (df_rule_from_json(RULE_AT(i), u, &nm, r, &pe) < 0) {
+                DF_ERRF(e, "rule #%u: %.200s", i + 1, pe.msg);
+                st = 400;
+                goto out;
+            }
+            if (df_store_get(a->store, u, r->rule_id, old, &stt) < 0) {
+                DF_ERRF(e, "rule #%u: rule %u not found", i + 1, r->rule_id);
+                st = 404;
+                goto out;
+            }
+            if (stt == DF_RS_DEL) {
+                DF_ERRF(e, "rule #%u: rule %u is pending deletion; commit or rollback first", i + 1, r->rule_id);
+                st = 409;
+                goto out;
+            }
+            if (old->type != r->type) {
+                DF_ERRF(e, "rule #%u: rule %u is a %s rule, the type cannot be changed (delete it and add a new rule)",
+                        i + 1, r->rule_id, df_rule_type_name(old->type));
+                st = 400;
+                goto out;
+            }
+            ids[i] = r->rule_id;
+        }
+        qsort(ids, n, sizeof(uint32_t), cmp_u32);
+        for (uint32_t i = 1; i < n; i++)
+            if (ids[i] == ids[i - 1]) {
+                DF_ERRF(e, "duplicate rule id %u", ids[i]);
+                st = 400;
+                goto out;
+            }
+    }
+    if (jl) {
+        jl_begin(jl, "replace");
+        df_jw_key(jl, n == 1 ? "rule" : "rules");
+        if (n != 1)
+            df_jw_arr(jl);
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        int rc, im = 0;
+
+        memset(&pe, 0, sizeof(pe));
+        if (df_rule_from_json(RULE_AT(i), u, &nm, r, &pe) < 0) {
+            if (rp) {
+                rp_warn(rp, "replace: rule #%u skipped: %s", i + 1, pe.msg);
+                continue;
+            }
+            DF_ERRF(e, "rule #%u: %.200s", i + 1, pe.msg);
+            st = 400;
+            goto undo;
+        }
+        if (rp == NULL) {
+            struct df_jw t;
+
+            if (df_store_get(a->store, u, r->rule_id, old, NULL) < 0) {
+                DF_ERRF(e, "rule #%u: rule %u not found", i + 1, r->rule_id);
+                st = 404;
+                goto undo;
+            }
+            df_jw_init(&t);
+            df_rule_to_json(&t, old, u, &nm);
+            if (t.oom || t.buf == NULL) {
+                df_jw_free(&t);
+                DF_ERRF(e, "out of memory");
+                st = 500;
+                goto undo;
+            }
+            undo[done].old = t.buf;          /* 接管缓冲区 */
+        }
+        rc = df_store_replace(a->store, u, r, &im, &pe);
+        if (rc < 0) {
+            if (rp) {
+                rp_warn(rp, "replace: rule %u skipped: %s", r->rule_id, pe.msg);
+                continue;
+            }
+            free(undo[done].old);
+            undo[done].old = NULL;
+            DF_ERRF(e, "rule #%u (id %u): %.200s", i + 1, r->rule_id, pe.msg);
+            st = st_of(rc);
+            goto undo;
+        }
+        if (undo)
+            undo[done].staged = !im;
+        if (!im)
+            *imm = 0;
+        done++;
+        if (jl)
+            df_rule_to_json(jl, r, u, &nm);
+    }
+#undef RULE_AT
+    if (jl) {
+        if (n != 1)
+            df_jw_arr_end(jl);
+        jl_end(jl);
+    }
+    *nrep = done;
+    if (undo_out) {
+        *undo_out = undo;
+        undo = NULL;
+    }
+    goto out;
+undo:
+    {
+        uint32_t lost = replace_undo(a, u, undo, done, pend0);
+        if (lost && e) {
+            size_t ml = strlen(e->msg);
+            snprintf(e->msg + ml, sizeof(e->msg) - ml, " (%u of %u earlier changes could not be undone)", lost, done);
+        }
+    }
+out:
+    undo_free(undo, n);
+    free(kids);
+    free(ids);
+    free(old);
+    free(r);
+    return st;
 }
 
 static const char *const ef_names[] = {
@@ -1288,9 +1548,85 @@ out:
     df_jw_free(&jl);
 }
 
+/* PUT /rules（批量）与 PUT /rules/{id}：原地修改，按需提交；提交失败时把修改撤销 */
+static void replace_req(struct api_req *q, uint32_t path_id)
+{
+    struct df_app *a = q->a;
+    unsigned u = q->u;
+    struct df_err e = {{0}};
+    struct undo_ent *undo = NULL;
+    struct df_jw jl;
+    uint32_t n = 0, pend0 = df_store_pending(a->store, u);
+    int commit, st, rc = 0, imm = 1, jon = jr_on(a, u);
+    double ms = 0;
+
+    if (qflag(q->rq, "commit", &commit) < 0) {
+        reply_err(q->rs, 400, "commit must be 0/1/true/false");
+        return;
+    }
+    if (need_body(q, 0) < 0)
+        return;
+    df_jw_init(&jl);
+    st = op_replace(a, u, q->body, path_id, NULL, jon ? &jl : NULL, &undo, &n, &imm, &e);
+    if (st) {
+        reply_err(q->rs, st, "%s", e.msg);
+        goto out;
+    }
+    if (commit) {
+        ms = commit_ms(a, u, &rc, &e);
+        if (rc < 0) {
+            uint32_t lost = replace_undo(a, u, undo, n, pend0);
+            if (lost)
+                reply_err(q->rs, 500, "commit failed and %u of the %u changes could not be undone: %s", lost, n,
+                          e.msg);
+            else
+                reply_err(q->rs, rc == -ENOMEM ? 500 : 400, "commit failed, none of the %u rules were changed: %s",
+                          n, e.msg);
+            goto out;
+        }
+        if (jon) {
+            jl_begin(&jl, "commit");
+            jl_end(&jl);
+        }
+    }
+    if (persist(q, &jl) < 0)
+        goto out;
+    df_jw_obj(q->w);
+    df_jw_kuint(q->w, "updated", n);
+    df_jw_kbool(q->w, "immediate", imm);
+    df_jw_kbool(q->w, "committed", commit);
+    if (commit)
+        w_double(q->w, "build_ms", ms);
+    df_jw_kuint(q->w, "pending", df_store_pending(a->store, u));
+    df_jw_obj_end(q->w);
+out:
+    undo_free(undo, n);
+    df_jw_free(&jl);
+}
+
+static void h_rules_put(struct api_req *q)
+{
+    replace_req(q, 0);
+}
+
+static void h_rule_put(struct api_req *q)
+{
+    uint32_t id;
+
+    if (rule_id_arg(q, q->sub[2], &id) < 0)
+        return;
+    replace_req(q, id);
+}
+
 static const char *state_name(uint8_t st)
 {
-    return st == DF_RS_LIVE ? "live" : st == DF_RS_ADD ? "pending_add" : st == DF_RS_DEL ? "pending_delete" : "free";
+    switch (st) {
+    case DF_RS_LIVE: return "live";
+    case DF_RS_ADD: return "pending_add";
+    case DF_RS_DEL: return "pending_delete";
+    case DF_RS_UPD: return "pending_update";
+    default: return "free";
+    }
 }
 
 /* 规则对象后面拼上额外字段（extra 为若干 "k":v，不含花括号） */
@@ -2001,6 +2337,373 @@ static void h_dyn_del(struct api_req *q)
     df_jw_obj_end(q->w);
 }
 
+/* ---------------- 流查询 ---------------- */
+
+#define FLOWQ_WAIT_US 1000000u          /* 等 worker 应答最多 1 秒 */
+
+/* ridx -> 用户可见规则号；无效（没有规则、用户不对、越界）返回 0 */
+static int rule_id_of(const struct df_app *a, unsigned u, uint32_t ridx, uint32_t *id)
+{
+    const struct df_user_sh *us = &a->sh.u[u];
+    uint32_t li = df_ridx_local(ridx);
+
+    if (!df_ridx_valid(ridx) || df_ridx_user(ridx) != u || us->meta == NULL || li > us->max_rules)
+        return 0;
+    *id = us->meta[li].rule_id;
+    return 1;
+}
+
+static void w_rule_ref(struct df_jw *w, const struct df_app *a, unsigned u, uint32_t ridx)
+{
+    uint32_t id;
+
+    if (rule_id_of(a, u, ridx, &id))
+        df_jw_uint(w, id);
+    else
+        df_jw_null(w);
+}
+
+/* 流上缓存的头部规则结果（按方向）：缓存对当前规则集有效时给规则号（没命中为 null），过期为 "stale" */
+static void w_cached(struct df_jw *w, const struct df_app *a, unsigned u, const struct df_flow *f,
+                     const uint32_t gen[2][DF_MAX_USER], const uint32_t best[2][DF_MAX_USER], uint32_t cur)
+{
+    df_jw_arr(w);
+    for (int d = 0; d < 2; d++) {
+        if (f->pkts[d] == 0)
+            df_jw_null(w);
+        else if (gen[d][u] != cur)
+            df_jw_str(w, "stale");
+        else
+            w_rule_ref(w, a, u, best[d][u]);
+    }
+    df_jw_arr_end(w);
+}
+
+/*
+ * 一条流的 JSON：流 key 是匹配层五元组，发起方在前；方向 0 是发起方 -> 应答方。
+ * 时间换算成 UNIX 毫秒（unix_base_ms 是 worker 时钟 0 秒对应的时刻）。user < 0 时列出所有用户。
+ */
+void df_api_flow_json(struct df_jw *w, struct df_app *a, int wi, const struct df_flow *f, uint32_t now,
+                      uint64_t unix_base_ms, int user)
+{
+    char sa[INET6_ADDRSTRLEN], da[INET6_ADDRSTRLEN];
+    int af = f->key.family == DF_AF_V6 ? AF_INET6 : AF_INET;
+    const uint8_t *src = f->init_swapped ? f->key.b : f->key.a, *dst = f->init_swapped ? f->key.a : f->key.b;
+    static const char *const st_names[] = {"syn", "fin_orig", "fin_reply", "rst"};
+
+    inet_ntop(af, src, sa, sizeof(sa));
+    inet_ntop(af, dst, da, sizeof(da));
+    df_jw_obj(w);
+    if (wi >= 0)
+        df_jw_kuint(w, "worker", (unsigned)wi);
+    df_jw_kuint(w, "family", f->key.family);
+    df_jw_kuint(w, "proto", f->key.proto);
+    df_jw_kstr(w, "sip", sa);
+    df_jw_kuint(w, "sport", f->init_swapped ? f->key.pb : f->key.pa);
+    df_jw_kstr(w, "dip", da);
+    df_jw_kuint(w, "dport", f->init_swapped ? f->key.pa : f->key.pb);
+    df_jw_kuint(w, "first_seen_ms", unix_base_ms + (uint64_t)f->first_ts * 1000);
+    df_jw_kuint(w, "last_seen_ms", unix_base_ms + (uint64_t)f->last_ts * 1000);
+    df_jw_kuint(w, "idle_s", now > f->last_ts ? now - f->last_ts : 0);
+    df_jw_kuint(w, "expires_in_s", f->expire > now ? f->expire - now : 0);
+    df_jw_key(w, "pkts");
+    df_jw_arr(w);
+    df_jw_uint(w, f->pkts[0]);
+    df_jw_uint(w, f->pkts[1]);
+    df_jw_arr_end(w);
+    df_jw_key(w, "bytes");
+    df_jw_arr(w);
+    df_jw_uint(w, f->bytes[0]);
+    df_jw_uint(w, f->bytes[1]);
+    df_jw_arr_end(w);
+    if (f->key.proto == 6) {
+        df_jw_key(w, "tcp_flags");
+        df_jw_arr(w);
+        df_jw_uint(w, f->tcp_flags[0]);
+        df_jw_uint(w, f->tcp_flags[1]);
+        df_jw_arr_end(w);
+        df_jw_key(w, "tcp_state");
+        df_jw_arr(w);
+        for (unsigned b = 0; b < DF_ARRAY_SIZE(st_names); b++)
+            if (f->tcp_state & (1u << b))
+                df_jw_str(w, st_names[b]);
+        df_jw_arr_end(w);
+    }
+    df_jw_kstr(w, "info_state", f->info_state == DF_INFO_DONE ? "done" : "pending");
+    df_jw_key(w, "users");
+    df_jw_arr(w);
+    for (unsigned u = 0; u < api_nusers(a); u++) {
+        const struct df_user_sh *us = &a->sh.u[u];
+        uint32_t r, id;
+
+        if (user >= 0 && (unsigned)user != u)
+            continue;
+        df_jw_obj(w);
+        df_jw_kuint(w, "index", u);
+        df_jw_key(w, "exact");
+        w_cached(w, a, u, f, f->xgen, f->xbest, __atomic_load_n(&us->xgen, __ATOMIC_RELAXED));
+        df_jw_key(w, "acl");
+        w_cached(w, a, u, f, f->gen, f->best, __atomic_load_n(&us->gen, __ATOMIC_RELAXED));
+        df_jw_key(w, "dynamic");
+        r = f->dyn[u];
+        if (rule_id_of(a, u, r, &id) && us->meta[df_ridx_local(r)].inc == f->dyn_inc[u] && f->dyn_exp[u] >= now) {
+            df_jw_obj(w);
+            df_jw_kuint(w, "rule", id);
+            df_jw_kuint(w, "remaining_s", f->dyn_exp[u] - now);
+            df_jw_obj_end(w);
+        } else {
+            df_jw_null(w);
+        }
+        df_jw_key(w, "info");
+        r = f->info_best[u];
+        if (rule_id_of(a, u, r, &id) && us->meta[df_ridx_local(r)].inc == f->info_inc[u])
+            df_jw_uint(w, id);
+        else
+            df_jw_null(w);
+        df_jw_obj_end(w);
+    }
+    df_jw_arr_end(w);
+    df_jw_obj_end(w);
+}
+
+static int parse_ip(const char *s, uint8_t *ip, uint8_t *fam)
+{
+    memset(ip, 0, 16);
+    if (strchr(s, ':')) {
+        *fam = DF_AF_V6;
+        return inet_pton(AF_INET6, s, ip) == 1 ? 0 : -1;
+    }
+    *fam = DF_AF_V4;
+    return inet_pton(AF_INET, s, ip) == 1 ? 0 : -1;
+}
+
+static int parse_proto(const char *s, uint8_t *p)
+{
+    uint64_t v;
+
+    if (strcasecmp(s, "tcp") == 0)
+        *p = 6;
+    else if (strcasecmp(s, "udp") == 0)
+        *p = 17;
+    else if (strcasecmp(s, "sctp") == 0)
+        *p = 132;
+    else if (parse_u64(s, 255, &v) == 0)
+        *p = (uint8_t)v;
+    else
+        return -1;
+    return 0;
+}
+
+/*
+ * 把命令发给所有 worker 并等应答（最多 1 秒）。每个 worker 的应答区常驻，序号区分请求，
+ * 超时不会留下竞争（见 struct df_flowq）。返回 0，或 HTTP 状态（503 命令队列满，504 超时）。
+ */
+static int flowq_run(struct api_req *q, struct df_cmd *c)
+{
+    struct df_app *a = q->a;
+    unsigned nw = api_nworkers(a), pending = 0;
+    uint8_t wait[DF_MAX_WORKERS];
+    uint64_t t0 = mono_us();
+    char late[200];
+    size_t ll = 0;
+
+    if (++a->flowq_seq == 0)
+        a->flowq_seq = 1;
+    c->seq = a->flowq_seq;
+    memset(wait, 0, sizeof(wait));
+    for (unsigned wi = 0; wi < nw; wi++) {
+        struct df_flowq *fq;
+        if (a->w[wi] == NULL || (fq = df_worker_flowq(a->w[wi])) == NULL)
+            continue;
+        __atomic_store_n(&fq->req, c->seq, __ATOMIC_RELEASE);
+        if (df_worker_cmd(a->w[wi], c) != 0) {
+            reply_err(q->rs, 503, "command queue of worker %u is full", wi);
+            return 503;
+        }
+        wait[wi] = 1;
+        pending++;
+    }
+    while (pending) {
+        for (unsigned wi = 0; wi < nw; wi++)
+            if (wait[wi] && __atomic_load_n(&df_worker_flowq(a->w[wi])->done, __ATOMIC_ACQUIRE) == c->seq) {
+                wait[wi] = 0;
+                pending--;
+            }
+        if (pending == 0)
+            break;
+        if (mono_us() - t0 > FLOWQ_WAIT_US) {
+            late[0] = '\0';
+            for (unsigned wi = 0; wi < nw; wi++) {
+                if (!wait[wi])
+                    continue;
+                /* 告诉 worker 不用再回了；它即使已经在写，写的也是常驻应答区，这里不再读 */
+                __atomic_store_n(&df_worker_flowq(a->w[wi])->req, 0, __ATOMIC_RELEASE);
+                if (ll + 8 < sizeof(late))
+                    ll += (size_t)snprintf(late + ll, sizeof(late) - ll, "%s%u", ll ? "," : "", wi);
+            }
+            reply_err(q->rs, 504, "worker(s) %s did not answer within 1 s", late);
+            return 504;
+        }
+        if (a->worker_poll) {
+            a->worker_poll(a);
+        } else {
+            struct timespec ts = {0, 1000000};
+            nanosleep(&ts, NULL);
+        }
+    }
+    return 0;
+}
+
+struct top_ref {
+    uint64_t bytes;
+    uint16_t wi, k;
+};
+
+static int top_cmp(const void *x, const void *y)
+{
+    const struct top_ref *a = x, *b = y;
+    return a->bytes < b->bytes ? 1 : a->bytes > b->bytes ? -1 : 0;
+}
+
+/* GET /flows?sip=&dip=&sport=&dport=&proto= 或 ?top=N（管理员） */
+static void h_flows(struct api_req *q)
+{
+    static const char *const keys[] = {"sip", "dip", "sport", "dport", "proto"};
+    struct df_app *a = q->a;
+    unsigned nw = api_nworkers(a), have = 0;
+    char v[5][INET6_ADDRSTRLEN + 8], tb[16];
+    struct df_cmd c;
+    uint64_t top = 0, scanned = 0;
+    int ht = qget(q->rq, "top", tb, sizeof(tb));
+
+    for (unsigned i = 0; i < 5; i++) {
+        int r = qget(q->rq, keys[i], v[i], sizeof(v[i]));
+        if (r < 0) {
+            reply_err(q->rs, 400, "bad %s", keys[i]);
+            return;
+        }
+        have += r > 0;
+    }
+    memset(&c, 0, sizeof(c));
+    if (ht != 0) {
+        if (have) {
+            reply_err(q->rs, 400, "use either top or sip/dip/sport/dport/proto, not both");
+            return;
+        }
+        if (ht < 0 || parse_u64(tb, DF_FLOWQ_MAX, &top) < 0 || top == 0) {
+            reply_err(q->rs, 400, "top must be 1..%u", DF_FLOWQ_MAX);
+            return;
+        }
+        c.op = DF_CMD_FLOW_TOP;
+        c.arg = (uint32_t)top;
+    } else {
+        struct df_key5 k;
+        uint8_t f2;
+        uint64_t sp, dp;
+
+        if (have != 5) {
+            reply_err(q->rs, 400, "need sip, dip, sport, dport and proto (or top=N)");
+            return;
+        }
+        memset(&k, 0, sizeof(k));
+        if (parse_ip(v[0], k.sip, &k.family) < 0 || parse_ip(v[1], k.dip, &f2) < 0 || f2 != k.family) {
+            reply_err(q->rs, 400, "sip and dip must be IPv4 or IPv6 addresses of the same family");
+            return;
+        }
+        if (parse_u64(v[2], 65535, &sp) < 0 || parse_u64(v[3], 65535, &dp) < 0) {
+            reply_err(q->rs, 400, "sport and dport must be 0..65535");
+            return;
+        }
+        if (parse_proto(v[4], &k.proto) < 0) {
+            reply_err(q->rs, 400, "proto must be tcp, udp, sctp or a protocol number");
+            return;
+        }
+        if (k.proto != 6 && k.proto != 17 && k.proto != 132) {
+            reply_err(q->rs, 400, "only tcp, udp and sctp flows are kept in the flow table");
+            return;
+        }
+        k.sport = (uint16_t)sp;
+        k.dport = (uint16_t)dp;
+        c.op = DF_CMD_FLOW_QUERY;
+        df_fkey_make(&c.key, &k);      /* 规范化 key：两个方向都能查到 */
+    }
+    if (flowq_run(q, &c) != 0)
+        return;
+    df_jw_obj(q->w);
+    df_jw_key(q->w, "flows");
+    df_jw_arr(q->w);
+    if (c.op == DF_CMD_FLOW_QUERY) {
+        for (unsigned wi = 0; wi < nw; wi++) {
+            const struct df_flowq *fq = a->w[wi] ? df_worker_flowq(a->w[wi]) : NULL;
+            if (fq && fq->n)
+                df_api_flow_json(q->w, a, (int)wi, &fq->ent[0], fq->now, df_worker_unix_ms(a->w[wi], 0), -1);
+        }
+    } else {
+        struct top_ref *refs = malloc(sizeof(*refs) * (nw * DF_FLOWQ_MAX + 1));
+        unsigned nr = 0;
+
+        if (refs == NULL) {
+            reply_err(q->rs, 500, "out of memory");
+            return;
+        }
+        for (unsigned wi = 0; wi < nw; wi++) {
+            const struct df_flowq *fq = a->w[wi] ? df_worker_flowq(a->w[wi]) : NULL;
+            if (fq == NULL)
+                continue;
+            scanned += fq->scanned;
+            for (uint32_t k = 0; k < fq->n && k < DF_FLOWQ_MAX; k++) {
+                refs[nr].bytes = fq->ent[k].bytes[0] + fq->ent[k].bytes[1];
+                refs[nr].wi = (uint16_t)wi;
+                refs[nr++].k = (uint16_t)k;
+            }
+        }
+        qsort(refs, nr, sizeof(*refs), top_cmp);
+        for (unsigned i = 0; i < nr && i < top; i++) {
+            const struct df_flowq *fq = df_worker_flowq(a->w[refs[i].wi]);
+            df_api_flow_json(q->w, a, refs[i].wi, &fq->ent[refs[i].k], fq->now,
+                             df_worker_unix_ms(a->w[refs[i].wi], 0), -1);
+        }
+        free(refs);
+    }
+    df_jw_arr_end(q->w);
+    df_jw_kuint(q->w, "workers", nw);
+    if (c.op == DF_CMD_FLOW_TOP)
+        df_jw_kuint(q->w, "scanned", scanned);
+    df_jw_obj_end(q->w);
+}
+
+/* ---------------- 报文命中测试 ---------------- */
+
+#define TRACE_BODY (1u << 20)        /* 16 个 9600 字节的十六进制整帧约 300KB */
+
+static void trace_req(struct api_req *q, int user)
+{
+    struct df_err e = {{0}};
+    int st;
+
+    if (q->rq->body_len > TRACE_BODY) {
+        reply_err(q->rs, 413, "trace body larger than %u bytes", TRACE_BODY);
+        return;
+    }
+    if (need_body(q, 0) < 0)
+        return;
+    st = df_trace_run(q->a, user, q->body, q->w, &e);
+    if (st)
+        reply_err(q->rs, st, "%s", e.msg);
+}
+
+/* POST /trace（管理员，看所有用户） */
+static void h_trace(struct api_req *q)
+{
+    trace_req(q, -1);
+}
+
+/* POST /users/{u}/trace（只看该用户） */
+static void h_user_trace(struct api_req *q)
+{
+    trace_req(q, (int)q->u);
+}
+
 /* ---------------- 封装模板 ---------------- */
 
 static void h_encaps_post(struct api_req *q)
@@ -2064,17 +2767,270 @@ static void h_encaps_get(struct api_req *q)
     df_jw_obj_end(q->w);
 }
 
+/* ---------------- NetFlow 运行时设置 ---------------- */
+
+/* 与配置文件 netflow 段相同的字段；with_state 时加上运行状态和计数 */
+static void w_netflow(struct df_jw *w, const struct df_app *a, int with_state)
+{
+    const struct df_config *c = &a->cfg;
+
+    df_jw_obj(w);
+    df_jw_kbool(w, "enabled", c->nf_enabled);
+    df_jw_kint(w, "version", c->nf.version);
+    df_jw_key(w, "collectors");
+    df_jw_arr(w);
+    for (unsigned i = 0; i < c->nf.ncollectors && i < DF_NF_MAX_COLLECTORS; i++)
+        if (memchr(c->nf.collectors[i], '\0', sizeof(c->nf.collectors[i])))
+            df_jw_str(w, c->nf.collectors[i]);
+    df_jw_arr_end(w);
+    df_jw_kuint(w, "active_timeout", c->nf_active_timeout);
+    df_jw_kuint(w, "source_id", c->nf.source_id);
+    df_jw_kuint(w, "template_interval", c->nf.tmpl_interval);
+    if (with_state) {
+        uint64_t rec, pkts, errs;
+
+        df_nf_stats(a->nf, &rec, &pkts, &errs);
+        df_jw_kbool(w, "running", a->nf != NULL);
+        df_jw_kstr(w, "source", a->nf_override ? "runtime" : "config");
+        df_jw_kuint(w, "records", rec);
+        df_jw_kuint(w, "packets", pkts);
+        df_jw_kuint(w, "errors", errs);
+    }
+    df_jw_obj_end(w);
+}
+
+static void nf_copy(struct df_config *dst, const struct df_config *src)
+{
+    dst->nf_enabled = src->nf_enabled;
+    dst->nf = src->nf;
+    dst->nf_active_timeout = src->nf_active_timeout;
+}
+
+/*
+ * 新的 netflow 设置生效：worker 先停止产生记录（nf_active_timeout 置 0），停掉导出线程，再按新设置
+ * 启动（导出线程只能有一个：worker ring 是单消费者）。worker 的 NetFlow ring 一直存在，所以运行时
+ * 才能打开。启动失败时恢复原来的设置。
+ */
+static int nf_apply(struct df_app *a, const struct df_config *nc, struct df_err *e)
+{
+    struct df_err pe = {{0}};
+
+    __atomic_store_n(&a->sh.nf_active_timeout, 0, __ATOMIC_RELEASE);
+    df_nf_stop(a->nf);
+    a->nf = NULL;
+    if (nc->nf_enabled) {
+        a->nf = df_nf_start(&nc->nf, a->w, api_nworkers(a), &pe);
+        if (a->nf == NULL) {
+            DF_ERRF(e, "netflow exporter start failed: %.200s", pe.msg);
+            if (a->cfg.nf_enabled && (a->nf = df_nf_start(&a->cfg.nf, a->w, api_nworkers(a), &pe)) != NULL)
+                __atomic_store_n(&a->sh.nf_active_timeout, a->cfg.nf_active_timeout, __ATOMIC_RELEASE);
+            else
+                a->cfg.nf_enabled = 0;
+            return -1;
+        }
+    }
+    nf_copy(&a->cfg, nc);
+    __atomic_store_n(&a->sh.nf_active_timeout, nc->nf_enabled ? nc->nf_active_timeout : 0, __ATOMIC_RELEASE);
+    DF_INFO("netflow: %s (v%d, %u collector(s), active timeout %u s)", nc->nf_enabled ? "enabled" : "disabled",
+            nc->nf.version, nc->nf.ncollectors, nc->nf_active_timeout);
+    return 0;
+}
+
+static void h_netflow_get(struct api_req *q)
+{
+    w_netflow(q->w, q->a, 1);
+}
+
+/* PUT /system/netflow：字段同配置文件 netflow 段，没给的保持当前值；校验用配置文件的解析代码 */
+static void h_netflow_put(struct api_req *q)
+{
+    struct df_app *a = q->a;
+    struct df_err e = {{0}};
+    struct df_config *nc;
+    struct df_jw jl;
+
+    if (q->rq->body_len > SMALL_BODY) {
+        reply_err(q->rs, 413, "netflow body larger than %u bytes", SMALL_BODY);
+        return;
+    }
+    if (need_body(q, 0) < 0 || need_object(q) < 0)
+        return;
+    nc = malloc(sizeof(*nc));
+    if (nc == NULL) {
+        reply_err(q->rs, 500, "out of memory");
+        return;
+    }
+    memcpy(nc, &a->cfg, sizeof(*nc));
+    if (df_config_parse_netflow(q->body, nc, &e) < 0) {
+        reply_err(q->rs, 400, "%s", e.msg);
+        goto out;
+    }
+    if (nf_apply(a, nc, &e) < 0) {
+        reply_err(q->rs, 500, "%s", e.msg);
+        goto out;
+    }
+    a->nf_override = 1;
+    df_jw_init(&jl);
+    if (a->sysjr && !a->replaying) {
+        jl_begin(&jl, "netflow");
+        df_jw_key(&jl, "body");
+        w_netflow(&jl, a, 0);
+        jl_end(&jl);
+        if (jl.oom || df_journal_append(a->sysjr, jl.buf, jl.len, &e) < 0) {
+            if (jl.oom)
+                snprintf(e.msg, sizeof(e.msg), "out of memory building journal record");
+            DF_ERR("api: system journal write failed: %s", e.msg);
+            reply_err(q->rs, 500, "change applied but not persisted: %s (fix the storage, then POST /api/v1/snapshot)",
+                      e.msg);
+            df_jw_free(&jl);
+            goto out;
+        }
+    }
+    df_jw_free(&jl);
+    df_jw_obj(q->w);
+    df_jw_kbool(q->w, "ok", 1);
+    df_jw_key(q->w, "netflow");
+    w_netflow(q->w, a, 1);
+    df_jw_obj_end(q->w);
+out:
+    free(nc);
+}
+
+/* ---------------- 全量导出（流式） ---------------- */
+
+#define EXP_CHUNK (64u * 1024)              /* 每段大约这么多字节 */
+
+struct exp_ctx {
+    struct df_app    *a;
+    unsigned          u;
+    uint8_t           type;
+    uint32_t          cursor;
+    uint64_t          n;
+    uint64_t          t0;
+    struct df_rule_in r;
+};
+
+/* 每次写一段规则行；控制线程单线程，导出期间规则库不会变化，游标始终有效 */
+static int exp_next(void *ctx, struct df_jw *w)
+{
+    struct exp_ctx *x = ctx;
+    struct df_names nm = df_app_names(x->a);
+    uint8_t stt;
+
+    while (w->len < EXP_CHUNK) {
+        if (!df_store_next_published(x->a->store, x->u, &x->cursor, x->type, &x->r, &stt)) {
+            if (x->n)
+                df_jw_raw(w, "\n]}\n", 4);
+            else
+                df_jw_raw(w, "]}\n", 3);
+            return w->oom ? -1 : 0;
+        }
+        if (x->n)
+            df_jw_raw(w, ",\n", 2);      /* 上一条规则的行尾逗号 */
+        df_rule_to_json(w, &x->r, x->u, &nm);
+        x->n++;
+    }
+    return w->oom ? -1 : 1;
+}
+
+static void exp_done(void *ctx, int ok)
+{
+    struct exp_ctx *x = ctx;
+
+    DF_INFO("api: user %u export %s: %llu rules in %.1f ms", x->u, ok ? "done" : "aborted",
+            (unsigned long long)x->n, (double)(mono_us() - x->t0) / 1000.0);
+    free(x);
+}
+
+/*
+ * GET /users/{u}/export[?type=T]：当前在数据面生效的规则（df_store_next_published）、用户配置、
+ * 封装模板。按行组织、整体是一个 JSON 对象：
+ *   {"format":"dfwd-export","version":1,...,"config":{..},"encaps":[..],
+ *   "rules":[
+ *   {规则},
+ *   {规则}
+ *   ]}
+ * 流式发送：内存占用与规则数无关；发送期间控制线程被占用。
+ */
+static void h_export(struct api_req *q)
+{
+    struct df_app *a = q->a;
+    const struct df_user_sh *us = &a->sh.u[q->u];
+    struct exp_ctx *x;
+    struct df_jw t;
+    struct tm tm;
+    time_t now = time(NULL);
+    char tb[16], ts[32];
+    const char *nm = user_name(a, q->u);
+    int type = 0, has;
+
+    has = qget(q->rq, "type", tb, sizeof(tb));
+    if (has < 0 || (has > 0 && tb[0] && ((type = df_rule_type_parse(tb)) <= DF_RT_NONE || type >= DF_RT_ATOM))) {
+        reply_err(q->rs, 400, "type must be exact/mask/keyword/host/url/sni/combo");
+        return;
+    }
+    x = calloc(1, sizeof(*x));
+    if (x == NULL) {
+        reply_err(q->rs, 500, "out of memory");
+        return;
+    }
+    x->a = a;
+    x->u = q->u;
+    x->type = (uint8_t)type;
+    x->t0 = mono_us();
+    gmtime_r(&now, &tm);
+    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    /* 第一行是对象开头：先生成完整对象，去掉最后的 '}' 再接 "rules" */
+    df_jw_init(&t);
+    df_jw_obj(&t);
+    df_jw_kstr(&t, "format", "dfwd-export");
+    df_jw_kuint(&t, "version", 1);
+    df_jw_kstr(&t, "user", nm ? nm : "");
+    df_jw_kuint(&t, "index", q->u);
+    df_jw_kstr(&t, "exported_at", ts);
+    df_jw_kstr(&t, "type", type ? df_rule_type_name((uint8_t)type) : "all");
+    df_jw_kuint(&t, "pending", df_store_pending(a->store, q->u));
+    df_jw_key(&t, "config");
+    w_config(&t, a, q->u);
+    df_jw_key(&t, "encaps");
+    df_jw_arr(&t);
+    for (unsigned id = 1; id <= DF_MAX_ENCAPS && us->encap; id++) {
+        const char *en = df_store_encap_name(a->store, q->u, id);
+        if (en)
+            w_encap(&t, 0, en, &us->encap[id]);
+    }
+    df_jw_arr_end(&t);
+    df_jw_obj_end(&t);
+    if (t.oom || t.len < 2) {
+        df_jw_free(&t);
+        free(x);
+        reply_err(q->rs, 500, "out of memory");
+        return;
+    }
+    df_jw_raw(q->w, t.buf, t.len - 1);
+    df_jw_raw(q->w, ",\n\"rules\":[\n", 12);
+    df_jw_free(&t);
+    q->rs->stream = exp_next;
+    q->rs->stream_ctx = x;
+    q->rs->stream_done = exp_done;
+}
+
 /* ---------------- 快照（日志压缩） ---------------- */
 
-static void snap_rule(struct df_jw *w, const struct df_rule_in *r, unsigned u, const struct df_names *nm)
+static void snap_rule(struct df_jw *w, const char *op, const struct df_rule_in *r, unsigned u,
+                      const struct df_names *nm)
 {
-    jl_begin(w, "add");
+    jl_begin(w, op);
     df_jw_key(w, "rule");
     df_rule_to_json(w, r, u, nm);
     jl_end(w);
 }
 
-/* 当前状态写成日志：封装模板、用户配置、已发布规则 + commit、未提交的暂存操作 */
+/*
+ * 当前状态写成日志：封装模板、用户配置、已发布版本（数据面生效的，含等待删除/替换的旧版本）+ commit，
+ * 然后是未提交的暂存操作：暂存新增 add、暂存修改 replace（新版本）、暂存删除 del。
+ * 每个规则号最多有一个暂存操作，回放顺序无关。
+ */
 static int snap_build(struct df_app *a, unsigned u, struct df_jw *w, uint64_t *lines)
 {
     struct df_names nm = df_app_names(a);
@@ -2104,24 +3060,24 @@ static int snap_build(struct df_app *a, unsigned u, struct df_jw *w, uint64_t *l
     w_config(w, a, u);
     jl_end(w);
     (*lines)++;
-    for (cur = 0; df_store_next(a->store, u, &cur, 0, r, &stt);)
-        if (stt == DF_RS_LIVE || stt == DF_RS_DEL) {
-            snap_rule(w, r, u, &nm);
-            (*lines)++;
-        }
+    for (cur = 0; df_store_next_published(a->store, u, &cur, 0, r, &stt);) {
+        snap_rule(w, "add", r, u, &nm);
+        (*lines)++;
+    }
     jl_begin(w, "commit");
     jl_end(w);
     (*lines)++;
-    for (cur = 0; df_store_next(a->store, u, &cur, 0, r, &stt);)
-        if (stt == DF_RS_ADD) {
-            snap_rule(w, r, u, &nm);
-            (*lines)++;
-        }
-    for (cur = 0; df_store_next(a->store, u, &cur, 0, r, &stt);)
-        if (stt == DF_RS_DEL) {
+    for (cur = 0; df_store_next(a->store, u, &cur, 0, r, &stt);) {
+        if (stt == DF_RS_ADD)
+            snap_rule(w, "add", r, u, &nm);
+        else if (stt == DF_RS_UPD)
+            snap_rule(w, "replace", r, u, &nm);
+        else if (stt == DF_RS_DEL)
             jl_ids(w, "del", &r->rule_id, 1);
-            (*lines)++;
-        }
+        else
+            continue;
+        (*lines)++;
+    }
     free(r);
     return w->oom ? -1 : 0;
 }
@@ -2130,7 +3086,7 @@ static void h_snapshot(struct api_req *q)
 {
     struct df_app *a = q->a;
     unsigned n = api_nusers(a);
-    uint64_t lines[DF_MAX_USER] = {0}, bytes[DF_MAX_USER] = {0};
+    uint64_t lines[DF_MAX_USER] = {0}, bytes[DF_MAX_USER] = {0}, sys_lines = 0, sys_bytes = 0;
 
     if (a->cfg.data_dir[0] == '\0') {
         reply_err(q->rs, 400, "persistence is disabled (data_dir is empty)");
@@ -2160,8 +3116,36 @@ static void h_snapshot(struct api_req *q)
         }
         DF_INFO("api: user %u journal compacted to %llu lines", u, (unsigned long long)lines[u]);
     }
+    /* 系统日志：运行时改过 netflow 时只保留当前设置一行，否则清空 */
+    if (a->sysjr) {
+        struct df_err e = {{0}};
+        struct df_jw w;
+        int rc;
+
+        df_jw_init(&w);
+        if (a->nf_override) {
+            jl_begin(&w, "netflow");
+            df_jw_key(&w, "body");
+            w_netflow(&w, a, 0);
+            jl_end(&w);
+            sys_lines = 1;
+        }
+        rc = w.oom ? -1 : df_journal_rewrite(a->sysjr, w.buf, w.len, &e);
+        sys_bytes = w.len;
+        df_jw_free(&w);
+        if (rc < 0) {
+            DF_ERR("api: snapshot of the system journal failed: %s", e.msg[0] ? e.msg : "out of memory");
+            reply_err(q->rs, 500, "snapshot of the system journal failed: %s", e.msg[0] ? e.msg : "out of memory");
+            return;
+        }
+    }
     df_jw_obj(q->w);
     df_jw_kbool(q->w, "ok", 1);
+    df_jw_key(q->w, "system");
+    df_jw_obj(q->w);
+    df_jw_kuint(q->w, "lines", sys_lines);
+    df_jw_kuint(q->w, "bytes", sys_bytes);
+    df_jw_obj_end(q->w);
     df_jw_key(q->w, "users");
     df_jw_arr(q->w);
     for (unsigned u = 0; u < n; u++) {
@@ -2269,6 +3253,20 @@ static int replay_line(void *ctx, const char *line, size_t len, uint64_t lineno)
         } else if (n == 0) {
             rc = -1;
         }
+    } else if (strcmp(op, "replace") == 0) {
+        int imm;
+        x = df_json_get(v, "rule");
+        if (x == NULL)
+            x = df_json_get(v, "rules");
+        if (x == NULL || (x->type != DF_JOBJ && x->type != DF_JARR)) {
+            rp_warn(c, "replace without \"rule\"/\"rules\" skipped");
+            rc = -1;
+        } else if (op_replace(a, c->u, x, 0, c, NULL, NULL, &n, &imm, &e) != 0) {
+            rp_warn(c, "replace skipped: %s", e.msg);
+            rc = -1;
+        } else if (n == 0) {
+            rc = -1;
+        }
     } else if (strcmp(op, "del") == 0) {
         if (rp_ids(c, v, &ids, &n) < 0)
             rc = -1;
@@ -2310,6 +3308,67 @@ static size_t replay_max_line(const struct df_app *a)
 
     /* 一行最多是一个请求的规范化结果；规范化（端口名、默认字段）后可能比原文长几倍，留足余量 */
     return mb > SIZE_MAX / 32 ? SIZE_MAX / 2 : DF_MAX(mb * 16, (size_t)64 << 20);
+}
+
+/* 系统日志的一行：{"op":"netflow","body":{...}}，按配置文件的规则校验后覆盖 netflow 设置 */
+static int replay_sys_line(void *ctx, const char *line, size_t len, uint64_t lineno)
+{
+    struct rp_ctx *c = ctx;
+    struct df_err e = {{0}};
+    const struct df_jval *v, *b;
+    struct df_config *nc;
+    struct df_jdoc *d;
+    const char *op;
+    char err[160];
+    int rc = 0;
+
+    c->lineno = lineno;
+    d = df_json_parse(line, len, err, sizeof(err));
+    if (d == NULL) {
+        rp_warn(c, "corrupted line skipped (%s)", err);
+        return -1;
+    }
+    v = df_json_root(d);
+    op = df_json_str(v, "op", NULL);
+    b = df_json_get(v, "body");
+    if (op == NULL || strcmp(op, "netflow") != 0 || b == NULL || b->type != DF_JOBJ) {
+        rp_warn(c, "line skipped: expected {\"op\":\"netflow\",\"body\":{...}}");
+        rc = -1;
+    } else if ((nc = malloc(sizeof(*nc))) == NULL) {
+        rp_warn(c, "out of memory");
+        rc = -1;
+    } else {
+        memcpy(nc, &c->a->cfg, sizeof(*nc));
+        if (df_config_parse_netflow(b, nc, &e) < 0) {
+            rp_warn(c, "netflow settings skipped: %s", e.msg);
+            rc = -1;
+        } else {
+            nf_copy(&c->a->cfg, nc);
+            c->a->nf_override = 1;
+        }
+        free(nc);
+    }
+    df_json_free(d);
+    return rc;
+}
+
+/* 回放系统日志：运行时修改过的 netflow 设置覆盖配置文件（导出线程由调用方按最终设置启动） */
+static int replay_system(struct df_app *a, struct df_err *e)
+{
+    struct rp_ctx c = {a, 0, df_journal_path(a->sysjr), 0, 0};
+    struct df_journal_stats st = {0, 0};
+
+    if (df_journal_replay(a->sysjr, (size_t)1 << 20, replay_sys_line, &c, &st, e) < 0)
+        return -1;
+    if (st.bad || c.problems)
+        DF_WARN("journal %s: %llu lines skipped, %llu problems", c.path, (unsigned long long)st.bad,
+                (unsigned long long)c.problems);
+    if (a->nf_override)
+        DF_INFO("journal %s: netflow settings changed at runtime override the configuration file: %s, v%d, "
+                "%u collector(s), active timeout %u s", c.path, a->cfg.nf_enabled ? "enabled" : "disabled",
+                a->cfg.nf.version, a->cfg.nf.ncollectors, a->cfg.nf_active_timeout);
+    a->sh.nf_active_timeout = a->cfg.nf_enabled ? a->cfg.nf_active_timeout : 0;
+    return 0;
 }
 
 static int replay_all(struct df_app *a, struct df_err *e)
@@ -2385,11 +3444,15 @@ static const struct ep EP_STATUS = {h_status, NULL, NULL, NULL};
 static const struct ep EP_WORKERS = {h_workers, NULL, NULL, NULL};
 static const struct ep EP_USERS = {h_users, NULL, NULL, NULL};
 static const struct ep EP_SNAPSHOT = {NULL, h_snapshot, NULL, NULL};
+static const struct ep EP_NETFLOW = {h_netflow_get, NULL, h_netflow_put, NULL};
+static const struct ep EP_FLOWS = {h_flows, NULL, NULL, NULL};
+static const struct ep EP_TRACE = {NULL, h_trace, NULL, NULL};
+static const struct ep EP_USER_TRACE = {NULL, h_user_trace, NULL, NULL};
 static const struct ep EP_USER = {h_user, NULL, NULL, NULL};
 static const struct ep EP_CONFIG = {NULL, NULL, h_config, NULL};
-static const struct ep EP_RULES = {h_rules_list, h_rules_add, NULL, NULL};
+static const struct ep EP_RULES = {h_rules_list, h_rules_add, h_rules_put, NULL};
 static const struct ep EP_RULES_DEL = {NULL, h_rules_delete, NULL, NULL};
-static const struct ep EP_RULE = {h_rule_get, NULL, NULL, h_rule_del};
+static const struct ep EP_RULE = {h_rule_get, NULL, h_rule_put, h_rule_del};
 static const struct ep EP_RULE_PRIO = {NULL, NULL, h_rule_prio, NULL};
 static const struct ep EP_PRIO = {NULL, h_prio, NULL, NULL};
 static const struct ep EP_COMMIT = {NULL, h_commit, NULL, NULL};
@@ -2398,6 +3461,7 @@ static const struct ep EP_STATS = {h_stats, NULL, NULL, NULL};
 static const struct ep EP_STATS_CLEAR = {NULL, h_stats_clear, NULL, NULL};
 static const struct ep EP_DYNAMIC = {h_dyn_get, NULL, NULL, h_dyn_del};
 static const struct ep EP_ENCAPS = {h_encaps_get, h_encaps_post, NULL, NULL};
+static const struct ep EP_EXPORT = {h_export, NULL, NULL, NULL};
 
 /* /users/{u} 之后的路径；s[0] 是 {u} */
 static const struct ep *user_ep(char (*s)[SEG_LEN], unsigned n)
@@ -2408,6 +3472,7 @@ static const struct ep *user_ep(char (*s)[SEG_LEN], unsigned n)
     } one[] = {
         {"config", &EP_CONFIG}, {"rules", &EP_RULES}, {"prio", &EP_PRIO}, {"commit", &EP_COMMIT},
         {"rollback", &EP_ROLLBACK}, {"stats", &EP_STATS}, {"dynamic", &EP_DYNAMIC}, {"encaps", &EP_ENCAPS},
+        {"export", &EP_EXPORT}, {"trace", &EP_USER_TRACE},
     };
 
     if (n == 1)
@@ -2491,6 +3556,12 @@ static void route(struct api_req *q)
         ep = &EP_USERS;
     } else if (n == 1 && strcmp(s[0], "snapshot") == 0) {
         ep = &EP_SNAPSHOT;
+    } else if (n == 2 && strcmp(s[0], "system") == 0 && strcmp(s[1], "netflow") == 0) {
+        ep = &EP_NETFLOW;
+    } else if (n == 1 && strcmp(s[0], "flows") == 0) {
+        ep = &EP_FLOWS;
+    } else if (n == 1 && strcmp(s[0], "trace") == 0) {
+        ep = &EP_TRACE;
     } else if (n >= 2 && strcmp(s[0], "users") == 0) {
         ep = user_ep(s + 1, n - 1);
         if (ep == NULL)
@@ -2533,6 +3604,9 @@ void df_api_handle(struct df_app *a, const struct df_http_req *rq, struct df_htt
     int rc;
 
     rs->status = 200;
+    rs->stream = NULL;                /* 调用方可能没有初始化这几个字段 */
+    rs->stream_ctx = NULL;
+    rs->stream_done = NULL;
     if (!memchr(rq->method, '\0', sizeof(rq->method)) || !memchr(rq->path, '\0', sizeof(rq->path)) ||
         !memchr(rq->query, '\0', sizeof(rq->query)) || !memchr(rq->auth, '\0', sizeof(rq->auth))) {
         reply_err(rs, 400, "malformed request");
@@ -2596,6 +3670,8 @@ void df_api_close(struct df_app *a)
 {
     df_http_close(a->http);
     a->http = NULL;
+    df_journal_close(a->sysjr);
+    a->sysjr = NULL;
     for (unsigned u = 0; u < DF_MAX_USER; u++) {
         df_journal_close(a->jr[u]);
         a->jr[u] = NULL;
@@ -2658,8 +3734,10 @@ int df_api_init(struct df_app *a, struct df_err *e)
         for (unsigned u = 0; u < n; u++)
             if ((a->jr[u] = df_journal_open(dir, u, e)) == NULL)
                 goto fail;
+        if ((a->sysjr = df_journal_open_name(dir, "system", e)) == NULL)
+            goto fail;
         a->replaying = 1;
-        if (replay_all(a, e) < 0)
+        if (replay_system(a, e) < 0 || replay_all(a, e) < 0)
             goto fail;
         a->replaying = 0;
     } else {

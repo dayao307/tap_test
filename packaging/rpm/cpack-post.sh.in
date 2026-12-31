@@ -1,0 +1,8 @@
+# CPack RPM post 脚本（由 CMake 从 packaging/rpm/cpack-post.sh.in 生成；内容直接嵌进 spec，不要写百分号）。
+# $1：1 首次安装，2 升级。服务不启用、不启动。
+rc=0
+@DF_SETUP@ || rc=$?
+if [ -d /run/systemd/system ] && command -v systemctl > /dev/null 2>&1; then
+    systemctl daemon-reload > /dev/null 2>&1 || :
+fi
+exit $rc

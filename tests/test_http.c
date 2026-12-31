@@ -553,6 +553,260 @@ static void test_socket(void)
     free(body);
 }
 
+/* ---------------- 流式响应 ---------------- */
+
+struct gen {
+    unsigned calls, max;       /* 生成 max 段后结束 */
+    size_t   chunk;
+    int      fail_at;          /* 第几次调用返回 -1（0 表示不出错） */
+    int      done_calls, done_ok;
+    char    *block;
+};
+
+static int gen_fn(void *ctx, struct df_jw *out)
+{
+    struct gen *g = ctx;
+
+    g->calls++;
+    if (g->fail_at && (int)g->calls == g->fail_at)
+        return -1;
+    CHECK_EQ(out->len, 0);                    /* 每段之前已清空 */
+    if (g->calls < g->max) {
+        g->block[0] = (char)('a' + g->calls % 26);
+        df_jw_raw(out, g->block, g->chunk);
+        return 1;
+    }
+    df_jw_raw(out, "END\n", 4);
+    return 0;
+}
+
+static void gen_done(void *ctx, int ok)
+{
+    struct gen *g = ctx;
+
+    g->done_calls++;
+    g->done_ok = ok;
+}
+
+static void stream_handler(void *ctx, const struct df_http_req *rq, struct df_http_resp *rs)
+{
+    (void)rq;
+    CHECK(rs->stream == NULL && rs->stream_done == NULL);
+    rs->status = 200;
+    df_jw_raw(&rs->body, "BEGIN\n", 6);
+    rs->stream = gen_fn;
+    rs->stream_ctx = ctx;
+    rs->stream_done = gen_done;
+}
+
+/* 读完整个响应（最多 cap 字节）；early 非 0 时读到 early 字节就关闭连接 */
+struct sclient {
+    uint16_t    port;
+    const char *req;
+    size_t      early;
+    char       *resp;
+    size_t      cap, n;
+};
+
+static void *sclient_main(void *arg)
+{
+    struct sclient *c = arg;
+    struct sockaddr_in sa;
+    struct timeval tv = {.tv_sec = 10};
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ssize_t r;
+
+    if (fd < 0)
+        return NULL;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(c->port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || send_all(fd, c->req, strlen(c->req)) < 0)
+        goto out;
+    while (c->n < c->cap && (r = recv(fd, c->resp + c->n, c->cap - c->n, 0)) > 0) {
+        c->n += (size_t)r;
+        if (c->early && c->n >= c->early)
+            break;
+    }
+out:
+    close(fd);           /* 提前关闭时接收缓冲里还有数据：内核回 RST，服务端下一次写失败 */
+    return NULL;
+}
+
+static int stream_roundtrip(struct df_http_srv *srv, struct sclient *c, struct gen *g)
+{
+    pthread_t th;
+    int rc = 0;
+
+    if (pthread_create(&th, NULL, sclient_main, c) != 0)
+        return -1;
+    for (int i = 0; i < 200 && rc == 0; i++)
+        rc = df_http_poll(srv, 50, stream_handler, g);
+    pthread_join(th, NULL);
+    return rc;
+}
+
+/* 解 chunked 编码，返回 0 表示格式正确且有结束块 */
+static int dechunk(const char *p, size_t n, char *out, size_t *olen)
+{
+    size_t o = 0;
+
+    for (;;) {
+        char *end;
+        unsigned long sz = strtoul(p, &end, 16);
+        if (end == p || end + 2 > p + n || end[0] != '\r' || end[1] != '\n')
+            return -1;
+        n -= (size_t)(end + 2 - p);
+        p = end + 2;
+        if (sz == 0)
+            return n == 2 && p[0] == '\r' && p[1] == '\n' ? (*olen = o, 0) : -1;
+        if (sz + 2 > n || p[sz] != '\r' || p[sz + 1] != '\n')
+            return -1;
+        memcpy(out + o, p, sz);
+        o += sz;
+        p += sz + 2;
+        n -= sz + 2;
+    }
+}
+
+static void test_stream(void)
+{
+    struct df_http_srv *srv;
+    struct sclient c;
+    struct gen g;
+    size_t cap = 16u << 20, blen = 0;
+    char *body = malloc(cap), *dec = malloc(cap);
+    const char *hend;
+    uint16_t port;
+
+    srv = listen_any(&port);
+    CHECK(srv && body && dec);
+    if (srv == NULL || body == NULL || dec == NULL)
+        goto out;
+
+    /* 1. HTTP/1.1：chunked，首段是处理函数写的内容，最后有结束块 */
+    memset(&g, 0, sizeof(g));
+    g.max = 40;
+    g.chunk = 100000;
+    g.block = malloc(g.chunk);
+    CHECK(g.block != NULL);
+    if (g.block == NULL)
+        goto out;
+    memset(g.block, 'z', g.chunk);
+    memset(&c, 0, sizeof(c));
+    c.port = port;
+    c.req = "GET /export HTTP/1.1\r\nHost: t\r\n\r\n";
+    c.resp = body;
+    c.cap = cap;
+    CHECK_EQ(stream_roundtrip(srv, &c, &g), 1);
+    CHECK_EQ(g.calls, 40);
+    CHECK(g.done_calls == 1 && g.done_ok == 1);
+    hend = memmem(body, c.n, "\r\n\r\n", 4);
+    CHECK(hend != NULL);
+    if (hend) {
+        CHECK(strncmp(body, "HTTP/1.1 200 OK\r\n", 17) == 0);
+        CHECK(memmem(body, (size_t)(hend - body) + 2, "Transfer-Encoding: chunked\r\n", 28) != NULL);
+        CHECK(memmem(body, (size_t)(hend - body) + 2, "Content-Length", 14) == NULL);
+        CHECK(memmem(body, (size_t)(hend - body) + 2, "Connection: close\r\n", 19) != NULL);
+        CHECK_EQ(dechunk(hend + 4, c.n - (size_t)(hend + 4 - body), dec, &blen), 0);
+        CHECK_EQ(blen, 6 + 39 * g.chunk + 4);
+        CHECK(memcmp(dec, "BEGIN\n", 6) == 0 && memcmp(dec + blen - 4, "END\n", 4) == 0);
+        CHECK(dec[6] == 'b' && dec[6 + g.chunk] == 'c' && dec[7] == 'z');
+    }
+
+    /* 2. HTTP/1.0：不分块，以关闭连接结束 */
+    memset(&c, 0, sizeof(c));
+    g.calls = 0;
+    g.done_calls = 0;
+    g.max = 5;
+    c.port = port;
+    c.req = "GET /export HTTP/1.0\r\n\r\n";
+    c.resp = body;
+    c.cap = cap;
+    CHECK_EQ(stream_roundtrip(srv, &c, &g), 1);
+    CHECK(g.done_calls == 1 && g.done_ok == 1);
+    hend = memmem(body, c.n, "\r\n\r\n", 4);
+    CHECK(hend != NULL);
+    if (hend) {
+        CHECK(memmem(body, (size_t)(hend - body) + 2, "Transfer-Encoding", 17) == NULL);
+        CHECK_EQ(c.n - (size_t)(hend + 4 - body), 6 + 4 * g.chunk + 4);
+    }
+
+    /* 3. 客户端读了一点就断开：服务端写失败后停止生成，done(ok=0)，之后照常服务 */
+    memset(&c, 0, sizeof(c));
+    g.calls = 0;
+    g.done_calls = 0;
+    g.max = 2000;                           /* 约 200MB，远大于套接字缓冲 */
+    c.port = port;
+    c.req = "GET /export HTTP/1.1\r\n\r\n";
+    c.resp = body;
+    c.cap = cap;
+    c.early = 1000;
+    CHECK_EQ(stream_roundtrip(srv, &c, &g), 1);
+    CHECK(g.done_calls == 1 && g.done_ok == 0);
+    CHECK(g.calls < g.max);
+
+    /* 4. 生成函数出错：断开连接，没有结束块 */
+    memset(&c, 0, sizeof(c));
+    g.calls = 0;
+    g.done_calls = 0;
+    g.max = 10;
+    g.fail_at = 3;
+    c.port = port;
+    c.req = "GET /export HTTP/1.1\r\n\r\n";
+    c.resp = body;
+    c.cap = cap;
+    CHECK_EQ(stream_roundtrip(srv, &c, &g), 1);
+    CHECK(g.done_calls == 1 && g.done_ok == 0);
+    hend = memmem(body, c.n, "\r\n\r\n", 4);
+    CHECK(hend != NULL);
+    if (hend)
+        CHECK(dechunk(hend + 4, c.n - (size_t)(hend + 4 - body), dec, &blen) != 0);
+    CHECK(c.n > 2 * g.chunk && c.n < 3 * g.chunk + 1000);
+
+    /* 5. 普通请求照常 */
+    {
+        struct client *cl = calloc(1, sizeof(*cl));
+        struct seen s;
+        struct df_jdoc *doc;
+        int st;
+
+        memset(&s, 0, sizeof(s));
+        s.status = 200;
+        CHECK(cl != NULL);
+        if (cl) {
+            cl->port = port;
+            cl->head = "GET /after HTTP/1.1\r\n\r\n";
+            CHECK_EQ(roundtrip(srv, cl, &s), 1);
+            CHECK_EQ(parse_resp(cl, &st, &doc), 0);
+            CHECK_EQ(st, 200);
+            df_json_free(doc);
+            free(cl);
+        }
+    }
+    free(g.block);
+out:
+    df_http_close(srv);
+    free(body);
+    free(dec);
+}
+
+static void test_http10_flag(void)
+{
+    struct df_http_req rq;
+    size_t cl, hl;
+    int ex;
+
+    CHECK_EQ(ph("GET / HTTP/1.0\r\n\r\n", &rq, &cl, &ex, &hl), 0);
+    CHECK_EQ(rq.http10, 1);
+    CHECK_EQ(ph("GET / HTTP/1.1\r\n\r\n", &rq, &cl, &ex, &hl), 0);
+    CHECK_EQ(rq.http10, 0);
+    CHECK_EQ(ph("GET / HTTP/1.00\r\n\r\n", &rq, &cl, &ex, &hl), 0);
+    CHECK_EQ(rq.http10, 0);
+}
+
 int main(void)
 {
     static const struct t_case tc[] = {
@@ -561,6 +815,8 @@ int main(void)
         {"query", test_query},
         {"listen_errors", test_listen_errors},
         {"socket_roundtrip", test_socket},
+        {"http10_flag", test_http10_flag},
+        {"stream", test_stream},
     };
 
     df_log_level = DF_LOG_ERR;

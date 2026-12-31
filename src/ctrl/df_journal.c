@@ -96,7 +96,7 @@ static int open_file(struct df_journal *j, struct df_err *e)
     return 0;
 }
 
-struct df_journal *df_journal_open(const char *dir, unsigned user, struct df_err *e)
+static struct df_journal *open_named(const char *dir, const char *name, unsigned user, struct df_err *e)
 {
     struct df_journal *j;
     size_t dl = dir ? strlen(dir) : 0;
@@ -114,7 +114,7 @@ struct df_journal *df_journal_open(const char *dir, unsigned user, struct df_err
     j->fd = -1;
     j->user = user;
     memcpy(j->dir, dir, dl + 1);
-    n = snprintf(j->path, sizeof(j->path), "%s/user%u.journal", dir, user);
+    n = snprintf(j->path, sizeof(j->path), "%s/%s.journal", dir, name);
     if (n < 0 || (size_t)n >= sizeof(j->path)) {
         DF_ERRF(e, "journal path too long");
         free(j);
@@ -129,6 +129,25 @@ struct df_journal *df_journal_open(const char *dir, unsigned user, struct df_err
     if (fsync_dir(j->dir) < 0)
         DF_WARN("journal: fsync directory %s: %s", j->dir, strerror(errno));
     return j;
+}
+
+struct df_journal *df_journal_open(const char *dir, unsigned user, struct df_err *e)
+{
+    char name[32];
+
+    snprintf(name, sizeof(name), "user%u", user);
+    return open_named(dir, name, user, e);
+}
+
+struct df_journal *df_journal_open_name(const char *dir, const char *name, struct df_err *e)
+{
+    size_t nl = name ? strlen(name) : 0;
+
+    if (nl == 0 || nl > 32 || strchr(name, '/') != NULL) {
+        DF_ERRF(e, "bad journal name");
+        return NULL;
+    }
+    return open_named(dir, name, 0, e);
 }
 
 void df_journal_close(struct df_journal *j)

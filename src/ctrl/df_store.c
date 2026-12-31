@@ -1143,19 +1143,30 @@ static struct df_combo_db *build_combo(struct df_store *s, unsigned committing, 
     return db;
 }
 
-static struct df_acl_set *build_acl(struct df_store *s, unsigned u, unsigned kind, int full,
-                                    struct df_err *e)
+/* 每块规则数：N4/N6 按配置（0 = 自动）；W4/W6/L2 每包查找，块越少越好，按 4 倍切，主要靠编译时间上限拆分 */
+static uint32_t chunk_rules(const struct df_store *s, unsigned kind)
+{
+    uint64_t c = s->cfg.acl_chunk ? s->cfg.acl_chunk : DF_ACL_CHUNK_AUTO;
+
+    if (kind != DF_ACL_N4 && kind != DF_ACL_N6)
+        c *= 4;
+    return c > UINT32_MAX ? UINT32_MAX : (uint32_t)c;
+}
+
+/* 收集用户 u 在 kind 类别里可见的带掩码规则，登记一个新 set 到 b；返回下标，失败返回 -1 */
+static int plan_acl(struct df_store *s, struct df_acl_batch *b, unsigned u, unsigned kind, int full,
+                    struct df_err *e)
 {
     struct cuser *cu = &s->u[u];
     struct df_acl_in *in;
-    struct df_acl_set *set;
     uint32_t n = 0;
-    char name[32];
+    char name[24];
+    int idx;
 
     in = malloc(sizeof(*in) * (cu->count[DF_RT_MASK] + 1));
     if (in == NULL) {
         DF_ERRF(e, "out of memory");
-        return (struct df_acl_set *)-1;
+        return -1;
     }
     for (uint32_t i = 1; i <= cu->max; i++) {
         const struct rec *r = &cu->recs[i];
@@ -1167,11 +1178,165 @@ static struct df_acl_set *build_acl(struct df_store *s, unsigned u, unsigned kin
         n++;
     }
     snprintf(name, sizeof(name), "acl%u_%u_%u", u, kind, ++s->seq);
-    set = n ? df_acl_build(kind, name, in, n, s->cfg.acl_max_size, s->cfg.socket, e) : NULL;
+    idx = df_acl_batch_build(b, kind, name, in, n, chunk_rules(s, kind), e);
     free(in);
-    if (n && set == NULL)
-        return (struct df_acl_set *)-1;
-    return set;
+    return idx;
+}
+
+struct keep_ctx {
+    const struct cuser *cu;
+    unsigned            u;
+};
+
+/* 提交之后仍然有效的块成员：已发布、没有暂存删除或替换（LIVE），且是同一条记录的规格 */
+static int keep_live(void *ctx, uint32_t ridx, const struct df_mask_spec *sp)
+{
+    const struct keep_ctx *k = ctx;
+    uint32_t i = df_ridx_local(ridx);
+    const struct rec *r;
+
+    if (df_ridx_user(ridx) != k->u || i == 0 || i > k->cu->max)
+        return 0;
+    r = &k->cu->recs[i];
+    return r->state == DF_RS_LIVE && r->type == DF_RT_MASK && r->u.spec == sp;
+}
+
+/*
+ * 提交时的 ACL：在已发布的 set 上增量更新，只重编译有新增/删除成员的块（被删除规则所在的块都会被
+ * 替换，旧块过了宽限期才释放，然后才释放被删除规则的规格）。登记的规则数和可见规则数对不上时
+ * （不应该发生）整类重建。
+ */
+static int plan_commit(struct df_store *s, struct df_acl_batch *b, unsigned u, uint32_t what, int *idx,
+                       uint32_t *changed, struct df_err *e)
+{
+    struct cuser *cu = &s->u[u];
+    struct df_acl_in *add[DF_ACL_NK] = {0};
+    uint32_t nadd[DF_ACL_NK] = {0}, nvis[DF_ACL_NK] = {0};
+    struct keep_ctx kc = {cu, u};
+    int rc = -ENOMEM;
+
+    for (unsigned k = 0; k < DF_ACL_NK; k++)
+        if ((what & (1u << k)) && (add[k] = malloc(sizeof(*add[k]) * (cu->count[DF_RT_MASK] + 1))) == NULL) {
+            DF_ERRF(e, "out of memory");
+            goto out;
+        }
+    for (uint32_t i = 1; i <= cu->max; i++) {
+        const struct rec *r = &cu->recs[i];
+        unsigned kinds;
+        if (r->type != DF_RT_MASK || (r->state != DF_RS_LIVE && r->state != DF_RS_ADD))
+            continue;
+        kinds = df_acl_kinds_of(r->u.spec) & what;
+        for (unsigned k = 0; kinds; k++, kinds >>= 1) {
+            if (!(kinds & 1))
+                continue;
+            nvis[k]++;
+            if (r->state == DF_RS_ADD) {
+                add[k][nadd[k]].ridx = df_ridx(u, i);
+                add[k][nadd[k]].prio = r->prio;
+                add[k][nadd[k]].s = r->u.spec;
+                nadd[k]++;
+            }
+        }
+    }
+    for (unsigned k = 0; k < DF_ACL_NK; k++) {
+        uint32_t nch = 0;
+        char name[24];
+        if (!(what & (1u << k)))
+            continue;
+        snprintf(name, sizeof(name), "acl%u_%u_%u", u, k, ++s->seq);
+        idx[k] = df_acl_batch_update(b, k, s->sh->rt->acl[u][k], name, keep_live, &kc, add[k], nadd[k],
+                                     s->sh->u[u].meta, chunk_rules(s, k), &nch, e);
+        if (idx[k] >= 0 && df_acl_batch_nrules(b, idx[k]) != nvis[k]) {
+            df_acl_batch_drop(b, idx[k]);
+            idx[k] = plan_acl(s, b, u, k, 1, e);
+            nch = 1;
+        }
+        if (idx[k] < 0) {
+            rc = -EINVAL;
+            goto out;
+        }
+        if (nch)
+            *changed |= 1u << k;
+    }
+    rc = 0;
+out:
+    for (unsigned k = 0; k < DF_ACL_NK; k++)
+        free(add[k]);
+    return rc;
+}
+
+/*
+ * 登记用户 u 要更新的 ACL 类别，并行编译后放进 nrt。
+ *   full：提交，what 里的类别在已发布的 set 上增量更新（只重编译成员有增删的块）；
+ *   否则：优先级调整，只重编译成员优先级与 meta 不一致的块。
+ * 没变的块与旧 set 共享。*changed 为实际替换的类别位图。失败时 nrt 不变。
+ */
+static int build_acls(struct df_store *s, unsigned u, int full, uint32_t what, struct df_rt *nrt,
+                      uint32_t *changed, struct df_err *e)
+{
+    const struct df_rt *old = s->sh->rt;
+    struct df_acl_set *sets[DF_ACL_NK] = {0};
+    struct df_acl_batch *b;
+    int idx[DF_ACL_NK];
+    int rc = -EINVAL;
+
+    *changed = 0;
+    if (!(what & D_ACL_ALL))
+        return 0;
+    b = df_acl_batch_new(s->cfg.acl_max_size, s->cfg.socket, e);
+    if (b == NULL)
+        return -ENOMEM;
+    for (unsigned k = 0; k < DF_ACL_NK; k++)
+        idx[k] = -1;
+    if (full && plan_commit(s, b, u, what & D_ACL_ALL, idx, changed, e) < 0)
+        goto out;
+    for (unsigned k = 0; k < DF_ACL_NK && !full; k++) {
+        if (!(what & (1u << k)))
+            continue;
+        if (old->acl[u][k]) {
+            uint32_t nstale;
+            char name[24];
+            snprintf(name, sizeof(name), "acl%u_%u_%u", u, k, ++s->seq);
+            idx[k] = df_acl_batch_reprio(b, old->acl[u][k], name, s->sh->u[u].meta, &nstale, e);
+            if (idx[k] >= 0 && nstale == 0)
+                continue;                  /* 这个类别没有块受影响 */
+        } else {
+            continue;                      /* 没有已发布的规则 */
+        }
+        if (idx[k] < 0)
+            goto out;
+        *changed |= 1u << k;
+    }
+    if (*changed == 0) {
+        rc = 0;
+        goto out;
+    }
+    if ((rc = df_acl_batch_run(b, e)) < 0)
+        goto out;
+    for (unsigned k = 0; k < DF_ACL_NK; k++)
+        if ((*changed & (1u << k)) && df_acl_batch_take(b, idx[k], &sets[k]) < 0) {
+            DF_ERRF(e, "out of memory");
+            rc = -ENOMEM;
+            goto out;
+        }
+    for (unsigned k = 0; k < DF_ACL_NK; k++) {
+        if (!(*changed & (1u << k)))
+            continue;
+        nrt->acl[u][k] = sets[k];
+        sets[k] = NULL;
+        if (nrt->acl[u][k])
+            nrt->acl_mask[u] |= (uint8_t)(1u << k);
+        else
+            nrt->acl_mask[u] &= (uint8_t)~(1u << k);
+    }
+    rc = 0;
+out:
+    for (unsigned k = 0; k < DF_ACL_NK; k++)
+        df_acl_free(sets[k]);
+    df_acl_batch_free(b);
+    if (rc < 0)
+        *changed = 0;
+    return rc;
 }
 
 #define BAD(p) ((void *)(p) == (void *)-1)
@@ -1182,6 +1347,7 @@ static int rebuild(struct df_store *s, unsigned u, int full, uint32_t what, stru
     struct df_rt *old = sh->rt, *nrt = malloc(sizeof(*nrt));
     struct cuser *cu = &s->u[u];
     uint64_t t0 = now_us();
+    uint32_t acl_changed = 0;
     int fail = 0;
 
     if (nrt == NULL) {
@@ -1189,19 +1355,14 @@ static int rebuild(struct df_store *s, unsigned u, int full, uint32_t what, stru
         return -ENOMEM;
     }
     *nrt = *old;
-    for (unsigned k = 0; k < DF_ACL_NK; k++) {
-        if (!(what & (1u << k)))
-            continue;
-        nrt->acl[u][k] = build_acl(s, u, k, full, e);
-        if (BAD(nrt->acl[u][k])) {
-            nrt->acl[u][k] = old->acl[u][k];
-            fail = 1;
-            goto out;
-        }
-        if (nrt->acl[u][k])
-            nrt->acl_mask[u] |= (uint8_t)(1u << k);
-        else
-            nrt->acl_mask[u] &= (uint8_t)~(1u << k);
+    if (build_acls(s, u, full, what, nrt, &acl_changed, e) < 0) {
+        fail = 1;
+        goto out;
+    }
+    if (!full && acl_changed == 0 && !(what & ~D_ACL_ALL)) {
+        /* 优先级调整没有影响任何块（例如改成原来的值）：不用发布 */
+        free(nrt);
+        return 0;
     }
     if (what & D_KW) {
         /*
@@ -1261,10 +1422,20 @@ out:
         }
     }
     __atomic_store_n(&sh->rt, nrt, __ATOMIC_RELEASE);
-    if (what & D_ACL_ALL)
-        gen_bump(s, u);   /* 流上缓存的只有 ACL 结果；其他引擎的结果每包按当前元数据比较 */
+    /*
+     * 流上缓存的只有 ACL 结果（其他引擎的结果每包按当前元数据比较），ACL 变了要递增 gen。
+     * worker 每批先取 rt（df_worker_process 开头）、后取 gen（static_stage）：先等一个宽限期，
+     * 所有 worker 都换到新 rt 之后再递增 gen，否则 worker 可能把旧 rt 查到的结果配上新 gen 缓存，
+     * 这条流以后一直用旧结果。递增后再等一个宽限期：返回时已经没有 worker 在用旧 gen 下缓存的结果
+     * （下面释放的规则下标也不会再被引用）。
+     */
     rcu_sync(s);
+    if (acl_changed) {
+        gen_bump(s, u);
+        rcu_sync(s);
+    }
 
+    /* 旧 set 里没被新 set 共享的块在这里释放（引用计数归零） */
     for (unsigned k = 0; k < DF_ACL_NK; k++)
         if (nrt->acl[u][k] != old->acl[u][k])
             df_acl_free(old->acl[u][k]);
@@ -1387,9 +1558,16 @@ int df_store_prio_batch(struct df_store *s, unsigned u, const uint32_t *ids, con
     /* 精确、关键字、HOST/URL/SNI、组合规则的结果每包按元数据里的当前优先级比较，改完立即生效 */
     for (unsigned i = 0; i < n && rc == 0; i++)
         rc = set_prio(s, u, ids[i], prios[i], &kinds, e);
-    /* ACL 内部按优先级选结果，需要用新优先级重编译（只针对已发布的规则），重编译后 ACL 结果缓存失效 */
+    /*
+     * ACL 内部按编译时的优先级选结果：重编译成员优先级变了的块（只针对已发布的规则，各块并行），
+     * 一次发布，之后 ACL 结果缓存失效。失败时优先级仍然生效（调用方据此记日志），这些类别标记为
+     * 需要重编译：下次提交时增量更新会发现成员优先级与元数据不一致的块并重编译；在那之前的
+     * 任何一次优先级调整也会顺带重编译它们。
+     */
     if (kinds) {
         int r2 = rebuild(s, u, 0, kinds, e);
+        if (r2 < 0)
+            s->u[u].dirty |= kinds;
         if (rc == 0)
             rc = r2;
     }

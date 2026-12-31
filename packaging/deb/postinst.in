@@ -1,0 +1,28 @@
+#!/bin/sh
+# dfwd 软件包 postinst（由 CMake 从 packaging/deb/postinst.in 生成）。
+# 生成 token、创建持久化目录（dfwd-setup），重新加载 systemd。服务不启用、不启动；
+# 升级时正在运行的 dfwd 也不重启（停机时间由管理员决定），只提示。
+set -e
+
+case "$1" in
+    configure)
+        @DF_SETUP@
+        # 没有 systemd 的容器、chroot 里跳过
+        if [ -d /run/systemd/system ] && command -v systemctl > /dev/null 2>&1; then
+            systemctl daemon-reload || true
+            # $2：之前配置过的版本（升级、重装时非空）
+            if [ -n "$2" ] && systemctl is-active --quiet dfwd.service; then
+                echo "dfwd: dfwd.service is still running the previous version;" \
+                     "restart it with 'systemctl restart dfwd' when convenient" >&2
+            fi
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

@@ -5,7 +5,7 @@
  *   dfwd -c <配置文件> [--check] [--duration 秒] [-- 额外 EAL 参数]
  *
  * 流程：加载配置 -> EAL -> 分配 worker/分发核 lcore -> 每 socket 一个 mbuf 池 -> 端口 ->
- * 共享状态、RCU、精确表、规则库、worker、分发 ring -> REST 接口（回放日志）-> NetFlow ->
+ * 共享状态、RCU、精确表、规则库、worker、分发 ring、探测 worker（trace）-> REST 接口（回放日志）-> NetFlow ->
  * 启动 lcore -> 主循环处理 REST 请求、每秒刷新链路 -> 收到 SIGINT/SIGTERM 或 --duration 到期后退出。
  */
 #include <errno.h>
@@ -382,7 +382,8 @@ static int make_tables(struct df_app *a, struct df_err *e)
     memset(&sc, 0, sizeof(sc));
     sc.nusers = c->nusers;
     sc.lim = c->lim;
-    sc.nworkers = a->nworkers;
+    /* Hyperscan scratch 每线程一份：真实 worker 加上报文命中测试的探测 worker（下标 nworkers） */
+    sc.nworkers = a->nworkers + 1;
     sc.kw_engine = c->kw_engine;
     sc.acl_max_size = c->acl_max_size;
     sc.acl_chunk = c->acl_chunk;
@@ -411,7 +412,8 @@ static int make_workers(struct df_app *a, struct df_err *e)
         wc.flow_capacity = (uint32_t)cap;
         wc.mp = s < NPOOLS ? a->pool[s] : NULL;
         wc.mp_big = s < NPOOLS ? a->pool_big[s] : NULL;
-        wc.nf_ring_size = c->nf_enabled ? NF_RING_SIZE : 0;
+        /* NetFlow ring 一直创建（每个 worker 16384 x 80 字节），运行时才能通过 REST 打开导出 */
+        wc.nf_ring_size = NF_RING_SIZE;
         wc.reasm_bufs = c->reasm_bufs;
         for (unsigned p = 0; p < DF_MAX_PORTS; p++)
             wc.txq[p] = (uint16_t)i;      /* worker i 独占每个端口的 TX 队列 i */
@@ -435,8 +437,8 @@ static int make_workers(struct df_app *a, struct df_err *e)
         }
     }
     DF_INFO("%u worker(s): flow table %" PRIu64 " entries each (%u total configured), reasm bufs %u, "
-            "netflow ring %u", a->nworkers, cap, c->flow_capacity, c->reasm_bufs,
-            c->nf_enabled ? NF_RING_SIZE : 0);
+            "netflow ring %u (%zu KB each)", a->nworkers, cap, c->flow_capacity, c->reasm_bufs, NF_RING_SIZE,
+            (size_t)NF_RING_SIZE * sizeof(struct df_flowrec) / 1024);
     return 0;
 }
 
@@ -481,6 +483,7 @@ static void teardown(struct df_app *a, int api_up, int ports_up)
         rte_ring_free(a->wring[i]);
         a->wring[i] = NULL;
     }
+    df_trace_close(a);
     df_store_free(a->store);
     a->store = NULL;
     df_exact_free(a->sh.exact);
@@ -512,9 +515,16 @@ static int run(struct df_app *a, const struct opts *o)
         goto stopped;
     if (make_tables(a, &e) < 0 || make_workers(a, &e) < 0)
         goto out;
+    /* 报文命中测试用的探测 worker：在控制线程上运行（REST 请求里同步处理），不占 lcore。
+     * 创建失败只影响 trace 接口（返回 503），不影响启动 */
+    if (df_trace_init(a, &e) < 0) {
+        DF_WARN("trace: probe worker not available: %s", e.msg);
+        e.msg[0] = '\0';
+    }
     api_up = 1;
     if (df_api_init(a, &e) < 0)
         goto out;
+    /* netflow 设置可能已被系统日志（运行时修改）覆盖 */
     if (c->nf_enabled) {
         a->nf = df_nf_start(&c->nf, a->w, a->nworkers, &e);
         if (a->nf == NULL)

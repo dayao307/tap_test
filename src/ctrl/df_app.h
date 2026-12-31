@@ -13,6 +13,7 @@
 #include "dp/df_dp.h"
 #include "export/df_nf.h"
 
+struct df_jval;
 struct df_worker;
 struct df_http_srv;
 struct df_journal;
@@ -127,12 +128,25 @@ struct df_app {
     uint64_t            start_ms;
     volatile int        stop;
     uint64_t            disp_drops;                /* 分发 ring 满丢弃 */
+
+    struct df_journal  *sysjr;                     /* <data_dir>/system.journal：运行时修改的系统设置 */
+    uint8_t             nf_override;               /* netflow 设置来自运行时修改（系统日志），不是配置文件 */
+    struct df_worker   *probe;                     /* 报文命中测试（trace）用的探测 worker，在控制线程上运行 */
+    struct rte_mempool *probe_pool;                /* 探测 worker 的 mbuf 池（单个 mbuf 放得下最大测试报文） */
+    uint32_t            flowq_seq;                 /* 流查询请求序号 */
+    /* 测试用：控制线程等待 worker 应答（流查询）时每轮调用，同步驱动 worker 处理命令；为空时睡眠等待 */
+    void              (*worker_poll)(struct df_app *a);
 };
 
 /* df_config.c */
 void df_config_defaults(struct df_config *c);
 int  df_config_parse(const char *json, size_t len, struct df_config *c, struct df_err *e);
 int  df_config_load(const char *path, struct df_config *c, struct df_err *e);
+/*
+ * 解析 netflow 段（配置文件与 PUT /api/v1/system/netflow 共用同一套校验）：在 c 的当前值上修改
+ * nf_enabled、nf、nf_active_timeout，没给的字段保持原值；失败时 c 可能已被改了一部分，调用方应在副本上解析。
+ */
+int  df_config_parse_netflow(const struct df_jval *o, struct df_config *c, struct df_err *e);
 /* 解析 "2-5,8,10-11" 形式的 lcore 列表，返回个数 */
 int  df_parse_lcores(const char *s, unsigned *out, unsigned max);
 

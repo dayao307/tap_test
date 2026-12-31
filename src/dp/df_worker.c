@@ -29,6 +29,7 @@
 #define REASM_MAX   4096
 #define MAX_ATOMS   32
 #define MAX_OUT     DF_MAX_USER
+#define TOP_BUDGET  256          /* FLOW_TOP 每轮循环最多检查的流数（不长时间停顿收包） */
 
 struct df_reasm {
     struct df_reasm *next;
@@ -57,10 +58,25 @@ struct txbuf {
     struct rte_mbuf *m[BURST_MAX];
 };
 
+/* 进行中的 FLOW_TOP 扫描：小顶堆保留字节数最大的 want 条 */
+struct topscan {
+    uint32_t seq;              /* 0 表示没有 */
+    uint32_t want;
+    int32_t  cursor;
+    uint32_t nheap;
+    uint64_t scanned;
+    struct {
+        uint64_t       bytes;
+        int32_t        idx;
+        struct df_fkey key;
+    } heap[DF_FLOWQ_MAX];
+};
+
 struct df_worker {
     unsigned            id;
     int                 socket;
     struct df_shared   *sh;
+    struct df_trace_rec *trace;        /* 探测 worker 处理报文时的追踪记录，平时为 NULL */
     struct df_flow_tbl *ft;
     struct rte_mempool *mp;
     struct rte_mempool *mp_big;
@@ -70,6 +86,7 @@ struct df_worker {
     df_tx_fn            tx_fn;
     void               *tx_ctx;
     uint8_t             manual_time;
+    uint8_t             probe;
     uint32_t            now;           /* 进程启动后的秒数 */
     uint64_t            unix_base_ms;  /* now = 0 时的 UNIX 毫秒 */
     uint64_t            tsc_hz, tsc0, next_flush_tsc;
@@ -80,6 +97,9 @@ struct df_worker {
     struct txbuf        tx[DF_MAX_PORTS];
     struct sc_ent       sc[SC_SIZE];
     struct frag_ent     frag[FRAG_SIZE];
+    /* 以下只在处理控制命令时访问 */
+    struct df_flowq    *flowq;         /* 流查询应答区（常驻） */
+    struct topscan      top;
 };
 
 /* 每包处理上下文 */
@@ -135,6 +155,7 @@ struct df_worker *df_worker_create(struct df_shared *sh, const struct df_worker_
     w->tx_fn = c->tx_fn;
     w->tx_ctx = c->tx_ctx;
     w->manual_time = c->manual_time;
+    w->probe = c->probe != 0;
     memcpy(w->txq, c->txq, sizeof(w->txq));
     w->tsc_hz = rte_get_tsc_hz();
     w->tsc0 = rte_rdtsc();
@@ -145,7 +166,7 @@ struct df_worker *df_worker_create(struct df_shared *sh, const struct df_worker_
     if (w->ft == NULL)
         goto fail;
     df_flow_set_expire_cb(w->ft, on_flow_expire, w);
-    if (c->nf_ring_size) {
+    if (c->nf_ring_size && !w->probe) {
         snprintf(name, sizeof(name), "df_nf_%u", c->id);
         w->nf_ring = rte_ring_create_elem(name, sizeof(struct df_flowrec), c->nf_ring_size,
                                           c->socket, RING_F_SP_ENQ | RING_F_SC_DEQ);
@@ -159,6 +180,11 @@ struct df_worker *df_worker_create(struct df_shared *sh, const struct df_worker_
                                        RING_F_SC_DEQ);
     if (w->cmd_ring == NULL) {
         DF_ERRF(e, "command ring create failed");
+        goto fail;
+    }
+    w->flowq = rte_zmalloc_socket("df_flowq", sizeof(*w->flowq), 64, c->socket);
+    if (w->flowq == NULL) {
+        DF_ERRF(e, "out of memory for the flow query area");
         goto fail;
     }
     if (c->reasm_bufs) {
@@ -188,12 +214,14 @@ void df_worker_free(struct df_worker *w)
     rte_ring_free(w->nf_ring);
     rte_ring_free(w->cmd_ring);
     rte_free(w->reasm_mem);
+    rte_free(w->flowq);
     rte_free(w);
 }
 
 const struct df_wstats *df_worker_stats(const struct df_worker *w) { return &w->st; }
 struct rte_ring *df_worker_nf_ring(struct df_worker *w) { return w->nf_ring; }
 struct df_flow_tbl *df_worker_flows(struct df_worker *w) { return w->ft; }
+struct df_flowq *df_worker_flowq(struct df_worker *w) { return w->flowq; }
 uint32_t df_worker_now(const struct df_worker *w) { return w->now; }
 uint64_t df_worker_unix_ms(const struct df_worker *w, uint32_t rel)
 {
@@ -214,6 +242,11 @@ static void sc_flush_ent(struct df_worker *w, struct sc_ent *e)
 
     if (e->ridx == 0 || e->pkts == 0)
         return;
+    if (DF_UNLIKELY(w->probe)) {   /* 探测 worker 不改共享的命中统计 */
+        e->pkts = 0;
+        e->bytes = 0;
+        return;
+    }
     mt = df_meta(w->sh, e->ridx);
     if (__atomic_load_n(&mt->inc, __ATOMIC_ACQUIRE) != e->inc ||
         !(__atomic_load_n(&mt->flags, __ATOMIC_ACQUIRE) & DF_RMF_ACTIVE)) {
@@ -313,11 +346,156 @@ static void on_flow_expire(struct df_flow_tbl *t, struct df_flow *f, void *ctx)
 
 void df_worker_set_time(struct df_worker *w, uint32_t now_sec) { w->now = now_sec; }
 
+/* 控制线程还在等这个序号的应答吗（超时放弃或发了新请求时不再写应答区） */
+static int flowq_wanted(const struct df_worker *w, uint32_t seq)
+{
+    return seq != 0 && __atomic_load_n(&w->flowq->req, __ATOMIC_ACQUIRE) == seq;
+}
+
+static void flowq_publish(struct df_worker *w, uint32_t seq, uint32_t n, uint64_t scanned)
+{
+    w->flowq->n = n;
+    w->flowq->now = w->now;
+    w->flowq->scanned = scanned;
+    __atomic_store_n(&w->flowq->done, seq, __ATOMIC_RELEASE);
+}
+
+static void flow_query(struct df_worker *w, const struct df_cmd *c)
+{
+    const struct df_fkey *kp = &c->key;
+    uint32_t n = 0;
+    int32_t i;
+
+    if (!flowq_wanted(w, c->seq))
+        return;
+    df_flow_lookup_bulk(w->ft, &kp, 1, &i);
+    if (i >= 0) {
+        w->flowq->ent[0] = *df_flow_at(w->ft, i);
+        n = 1;
+    }
+    flowq_publish(w, c->seq, n, 0);
+}
+
+static inline uint64_t flow_bytes(const struct df_flow *f)
+{
+    return f->bytes[0] + f->bytes[1];
+}
+
+static void top_sift_down(struct topscan *t, uint32_t i)
+{
+    for (;;) {
+        uint32_t l = 2 * i + 1, m = i;
+        if (l < t->nheap && t->heap[l].bytes < t->heap[m].bytes)
+            m = l;
+        if (l + 1 < t->nheap && t->heap[l + 1].bytes < t->heap[m].bytes)
+            m = l + 1;
+        if (m == i)
+            return;
+        RTE_SWAP(t->heap[i], t->heap[m]);
+        i = m;
+    }
+}
+
+static void top_push(struct topscan *t, int32_t idx, const struct df_flow *f)
+{
+    uint64_t b = flow_bytes(f);
+    uint32_t i;
+
+    if (t->nheap < t->want) {
+        i = t->nheap++;
+        t->heap[i].bytes = b;
+        t->heap[i].idx = idx;
+        t->heap[i].key = f->key;
+        while (i && t->heap[(i - 1) / 2].bytes > t->heap[i].bytes) {
+            RTE_SWAP(t->heap[i], t->heap[(i - 1) / 2]);
+            i = (i - 1) / 2;
+        }
+        return;
+    }
+    if (t->want == 0 || b <= t->heap[0].bytes)
+        return;
+    t->heap[0].bytes = b;
+    t->heap[0].idx = idx;
+    t->heap[0].key = f->key;
+    top_sift_down(t, 0);
+}
+
+/* 扫描完：按字节数从大到小把流表项拷进应答区（期间已结束或下标被复用的流跳过） */
+static void top_finish(struct df_worker *w)
+{
+    struct topscan *t = &w->top;
+    uint32_t n = 0, cnt = t->nheap;
+
+    if (flowq_wanted(w, t->seq)) {
+        while (t->nheap) {
+            uint32_t k = --t->nheap;
+            RTE_SWAP(t->heap[0], t->heap[k]);   /* 最小的换到末尾 */
+            top_sift_down(t, 0);
+        }
+        /* 现在 heap[] 按字节数从大到小 */
+        for (uint32_t k = 0; k < cnt; k++) {
+            int32_t idx = t->heap[k].idx;
+            const struct df_flow *f;
+            if (idx < 0 || df_flow_next(w->ft, idx - 1) != idx)
+                continue;
+            f = df_flow_at(w->ft, idx);
+            if (memcmp(&f->key, &t->heap[k].key, sizeof(f->key)) != 0)
+                continue;
+            w->flowq->ent[n++] = *f;
+        }
+        flowq_publish(w, t->seq, n, t->scanned);
+    }
+    t->seq = 0;
+}
+
+static void top_step(struct df_worker *w, uint32_t budget)
+{
+    struct topscan *t = &w->top;
+
+    if (!flowq_wanted(w, t->seq)) {       /* 控制线程已放弃 */
+        t->seq = 0;
+        return;
+    }
+    while (budget--) {
+        int32_t i = df_flow_next(w->ft, t->cursor);
+        if (i < 0) {
+            top_finish(w);
+            return;
+        }
+        t->cursor = i;
+        t->scanned++;
+        top_push(t, i, df_flow_at(w->ft, i));
+    }
+}
+
+static void top_start(struct df_worker *w, const struct df_cmd *c)
+{
+    struct topscan *t = &w->top;
+
+    if (!flowq_wanted(w, c->seq))
+        return;
+    t->seq = c->seq;
+    t->want = c->arg < DF_FLOWQ_MAX ? c->arg : DF_FLOWQ_MAX;
+    t->cursor = -1;
+    t->nheap = 0;
+    t->scanned = 0;
+    for (uint32_t k = 0; k < DF_FLOWQ_MAX; k++)
+        t->heap[k].idx = -1;
+}
+
 static void do_cmds(struct df_worker *w)
 {
     struct df_cmd c;
 
     while (rte_ring_sc_dequeue_elem(w->cmd_ring, &c, sizeof(c)) == 0) {
+        if (c.op == DF_CMD_FLOW_QUERY) {
+            flow_query(w, &c);
+            continue;
+        }
+        if (c.op == DF_CMD_FLOW_TOP) {
+            top_start(w, &c);
+            continue;
+        }
         if (c.op == DF_CMD_DYN_DEL && c.user < DF_MAX_USER) {
             const struct df_fkey *kp = &c.key;
             int32_t i;
@@ -349,6 +527,30 @@ void df_worker_tick(struct df_worker *w)
         do_cmds(w);
         w->next_flush_tsc = tsc + w->tsc_hz / 10;
     }
+    if (DF_UNLIKELY(w->top.seq != 0))
+        top_step(w, TOP_BUDGET);
+}
+
+void df_worker_cmd_poll(struct df_worker *w)
+{
+    do_cmds(w);
+    while (w->top.seq != 0)
+        top_step(w, UINT32_MAX);
+}
+
+void df_worker_set_trace(struct df_worker *w, struct df_trace_rec *t)
+{
+    w->trace = w->probe ? t : NULL;
+}
+
+void df_worker_probe_reset(struct df_worker *w)
+{
+    for (int32_t i = df_flow_next(w->ft, -1); i >= 0; i = df_flow_next(w->ft, i))
+        df_flow_delete(w->ft, i);
+    memset(w->frag, 0, sizeof(w->frag));
+    memset(w->sc, 0, sizeof(w->sc));
+    w->sample_ctr = 0;
+    w->top.seq = 0;
 }
 
 /* ---------------- 发送 ---------------- */
@@ -390,6 +592,30 @@ static void tx_one(struct df_worker *w, uint16_t port, struct rte_mbuf *m)
         tx_flush_port(w, port);
 }
 
+/* ---------------- 追踪记录（只有探测 worker 挂了记录区时调用） ---------------- */
+
+static void __attribute__((noinline, cold)) tr_cand(struct df_worker *w, uint32_t ridx, uint8_t src)
+{
+    unsigned u = df_ridx_user(ridx);
+    struct df_trace_user *tu;
+
+    if (!df_ridx_valid(ridx) || u >= DF_MAX_USER)
+        return;
+    tu = &w->trace->u[u];
+    for (unsigned i = 0; i < tu->ncand; i++)
+        if (tu->cand[i] == ridx)
+            return;                    /* 同一条规则只记第一次（来源以第一次为准） */
+    if (tu->ncand < DF_TRACE_CAND) {
+        tu->cand[tu->ncand] = ridx;
+        tu->src[tu->ncand++] = src;
+    } else if (tu->cand_lost < 255) {
+        tu->cand_lost++;
+    }
+}
+
+#define TR_CAND(w, ridx, src) do { if (DF_UNLIKELY((w)->trace != NULL)) tr_cand((w), (ridx), (src)); } while (0)
+#define TR_RES(w, uu, r) do { if (DF_UNLIKELY((w)->trace != NULL)) (w)->trace->u[(uu)].result = (r); } while (0)
+
 /* ---------------- 候选规则 ---------------- */
 
 static inline int meta_live(const struct df_rule_meta *mt)
@@ -397,7 +623,7 @@ static inline int meta_live(const struct df_rule_meta *mt)
     return (mt->flags & DF_RMF_ACTIVE) != 0;
 }
 
-static inline void cand(struct df_worker *w, struct pctx *p, uint32_t ridx)
+static inline void cand(struct df_worker *w, struct pctx *p, uint32_t ridx, uint8_t src)
 {
     unsigned u = df_ridx_user(ridx);
     const struct df_rule_meta *mt;
@@ -407,6 +633,7 @@ static inline void cand(struct df_worker *w, struct pctx *p, uint32_t ridx)
     mt = &w->sh->u[u].meta[df_ridx_local(ridx)];
     if (!meta_live(mt))
         return;
+    TR_CAND(w, ridx, src);
     if (w->sh->stats_all_hits)
         sc_count(w, ridx, mt->inc, p->len);
     if (mt->prio < p->bprio[u]) {
@@ -463,10 +690,12 @@ static int kw_hit(uint32_t ridx, const void *opaque, void *c)
         add_atom(p, ridx);
         return 0;
     }
-    cand(w, p, ridx);
+    cand(w, p, ridx, DF_TS_KW);
     if (p->f) {
         const struct df_action *a = &w->sh->u[u].act[mt->action];
         if (a->flags & DF_AF_BIND_DYN) {
+            if (DF_UNLIKELY(w->trace != NULL))
+                w->trace->u[u].dyn_bind = ridx;
             if (p->f->dyn[u] != ridx)
                 w->st.dyn_binds++;
             p->f->dyn[u] = ridx;
@@ -546,6 +775,7 @@ static void info_hit(uint32_t ridx, void *c)
             f->info_atoms[f->ninfo_atoms++] = ridx;
         return;
     }
+    TR_CAND(w, ridx, DF_TS_INFO);
     if (!df_ridx_valid(f->info_best[u]) || mt->prio < df_meta(w->sh, f->info_best[u])->prio) {
         f->info_best[u] = ridx;
         f->info_inc[u] = mt->inc;
@@ -649,7 +879,7 @@ static void combo_hit(uint32_t ridx, void *c)
     unsigned u = df_ridx_user(ridx);
 
     if (u < cc->w->sh->nusers && cc->w->sh->u[u].enabled)
-        cand(cc->w, cc->p, ridx);
+        cand(cc->w, cc->p, ridx, DF_TS_COMBO);
 }
 
 /* ---------------- 分片 ---------------- */
@@ -780,6 +1010,8 @@ static void flow_stage(struct df_worker *w, struct pctx *P, uint16_t n)
             }
             if (fi < 0) {
                 w->st.flows_full++;
+                if (DF_UNLIKELY(w->trace != NULL))
+                    w->trace->flow = 3;
                 continue;
             }
         }
@@ -792,6 +1024,10 @@ static void flow_stage(struct df_worker *w, struct pctx *P, uint16_t n)
             w->st.flows_new++;
         }
         p->dir = p->swapped != p->f->init_swapped;
+        if (DF_UNLIKELY(w->trace != NULL)) {
+            w->trace->flow = created ? 1 : 2;
+            w->trace->dir = p->dir;
+        }
         flow_update(w, p);
     }
 }
@@ -825,11 +1061,11 @@ static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pct
             if (!sh->u[u].enabled)
                 continue;
             if (p->f && p->f->xgen[p->dir][u] == xgen[u])
-                cand(w, p, p->f->xbest[p->dir][u]);
+                cand(w, p, p->f->xbest[p->dir][u], DF_TS_EXACT | DF_TS_CACHED);
             else
                 need_x[i] |= (uint8_t)(1u << u);
             if (p->f && p->f->gen[p->dir][u] == gen[u])
-                cand(w, p, p->f->best[p->dir][u]);
+                cand(w, p, p->f->best[p->dir][u], DF_TS_ACL | DF_TS_CACHED);
             else
                 need_a[i] |= (uint8_t)(1u << u);
         }
@@ -850,7 +1086,7 @@ static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pct
                 if (!(need_x[xi[j]] & (1u << u)))
                     continue;
                 x = xs[j] ? __atomic_load_n(&xs[j]->r[u], __ATOMIC_ACQUIRE) : 0;
-                cand(w, p, x);
+                cand(w, p, x, DF_TS_EXACT);
                 if (p->f) {
                     p->f->xbest[p->dir][u] = x;
                     p->f->xgen[p->dir][u] = xgen[u];
@@ -888,8 +1124,13 @@ static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pct
             if (m == 0)
                 continue;
             df_acl_classify(set, dp, res, m, sh->u[u].meta);
-            for (uint16_t q = 0; q < m; q++)
+            for (uint16_t q = 0; q < m; q++) {
+                /* 每个 ACL 集合（按地址族、分块）给出一条，追踪时都记下 */
+                if (DF_UNLIKELY(w->trace != NULL) && df_ridx_valid(res[q]) &&
+                    meta_live(&sh->u[u].meta[df_ridx_local(res[q])]))
+                    tr_cand(w, res[q], DF_TS_ACL);
                 sbest[map[q]][u] = better(sh, sbest[map[q]][u], res[q]);
+            }
         }
     }
     for (uint16_t j = 0; j < na; j++) {
@@ -897,7 +1138,7 @@ static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pct
         for (unsigned u = 0; u < sh->nusers; u++) {
             if (!(need_a[ai[j]] & (1u << u)))
                 continue;
-            cand(w, p, sbest[j][u]);
+            cand(w, p, sbest[j][u], DF_TS_ACL);
             if (p->f) {
                 p->f->best[p->dir][u] = sbest[j][u];
                 p->f->gen[p->dir][u] = gen[u];
@@ -939,7 +1180,7 @@ static void wide_stage(struct df_worker *w, const struct df_rt *rt, struct pctx 
                 continue;
             df_acl_classify(set, dp, res, m, sh->u[u].meta);
             for (uint16_t q = 0; q < m; q++)
-                cand(w, &P[map[q]], res[q]);
+                cand(w, &P[map[q]], res[q], DF_TS_ACL_WIDE);
         }
     }
 }
@@ -984,8 +1225,10 @@ static void output_stage(struct df_worker *w, struct pctx *p, int inner, uint16_
         uint32_t ridx = p->best[u];
         int port;
 
-        if (!us->enabled)
+        if (!us->enabled) {
+            TR_RES(w, u, DF_TR_DISABLED);
             continue;
+        }
         if (df_ridx_valid(ridx)) {
             any = 1;
             if (!sh->stats_all_hits)
@@ -994,18 +1237,28 @@ static void output_stage(struct df_worker *w, struct pctx *p, int inner, uint16_
         } else if (us->default_act) {
             a = &us->act[us->default_act];
         } else {
+            TR_RES(w, u, DF_TR_NOMATCH);
             continue;
+        }
+        if (DF_UNLIKELY(w->trace != NULL)) {
+            struct df_trace_user *tu = &w->trace->u[u];
+            tu->best = ridx;
+            tu->by_default = !df_ridx_valid(ridx);
+            tu->action = (uint16_t)(a - us->act);
         }
         if (a->verdict != DF_V_FWD) {
             w->st.drop_rule++;
+            TR_RES(w, u, DF_TR_DROP_RULE);
             continue;
         }
         if ((a->flags & DF_AF_DROP_TCP_NOPAYLOAD) && tcp && plen == 0) {
             w->st.drop_nopayload++;
+            TR_RES(w, u, DF_TR_DROP_NOPAYLOAD);
             continue;
         }
         if (a->first_n && p->f && p->f->pkts[0] + p->f->pkts[1] > a->first_n) {
             w->st.drop_firstn++;
+            TR_RES(w, u, DF_TR_DROP_FIRSTN);
             continue;
         }
         if (a->sample > 1) {
@@ -1013,12 +1266,14 @@ static void output_stage(struct df_worker *w, struct pctx *p, int inner, uint16_
                                                        : (++w->sample_ctr % a->sample) == 0;
             if (!keep) {
                 w->st.drop_sample++;
+                TR_RES(w, u, DF_TR_DROP_SAMPLE);
                 continue;
             }
         }
         port = pick_port(w, a, h);
         if (port < 0) {
             w->st.drop_nogroup++;
+            TR_RES(w, u, DF_TR_DROP_NOGROUP);
             continue;
         }
         out[nout].user = (uint8_t)u;
@@ -1042,6 +1297,7 @@ static void output_stage(struct df_worker *w, struct pctx *p, int inner, uint16_
             m = rte_pktmbuf_copy(p->m, w->mp, 0, UINT32_MAX);
             if (m == NULL) {
                 w->st.drop_nombuf++;
+                TR_RES(w, out[j].user, DF_TR_DROP_NOMBUF);
                 continue;
             }
             w->st.copies++;
@@ -1060,9 +1316,18 @@ static void output_stage(struct df_worker *w, struct pctx *p, int inner, uint16_
             const struct df_encap *en = a->encap ? &sh->u[out[j].user].encap[a->encap] : NULL;
             if (df_act_apply(m, p->pm, a, en, &c) < 0) {
                 w->st.drop_action++;
+                TR_RES(w, out[j].user, DF_TR_DROP_ACTION);
                 rte_pktmbuf_free(m);
                 continue;
             }
+        }
+        if (DF_UNLIKELY(w->trace != NULL)) {
+            struct df_trace_user *tu = &w->trace->u[out[j].user];
+            tu->result = DF_TR_FWD;
+            tu->out_port = out[j].port;
+            tu->out_len = rte_pktmbuf_pkt_len(m);
+            memcpy(tu->out_head, rte_pktmbuf_mtod(m, const void *),
+                   DF_MIN((uint32_t)DF_TRACE_HEAD, rte_pktmbuf_data_len(m)));
         }
         tx_one(w, out[j].port, m);
     }
@@ -1122,6 +1387,11 @@ void df_worker_process(struct df_worker *w, struct rte_mbuf **pkts, uint16_t n, 
         p->k = df_match_key(p->pm, inner);
         if ((p->pm->frag & DF_FRAG_IS_FRAG) && p->k->family != DF_AF_NONE)
             p->k = frag_fix(w, p, p->k);
+        if (DF_UNLIKELY(w->trace != NULL)) {
+            w->trace->parsed = 1;
+            w->trace->pm = *p->pm;
+            w->trace->key = *p->k;
+        }
         p->flowable = (p->k->proto == 6 || p->k->proto == 17 || p->k->proto == 132) &&
                       p->k->family != DF_AF_NONE &&
                       ((p->pm->frag & (DF_FRAG_IS_FRAG | DF_FRAG_FIRST)) != DF_FRAG_IS_FRAG ||
@@ -1166,7 +1436,7 @@ void df_worker_process(struct df_worker *w, struct rte_mbuf **pkts, uint16_t n, 
                     f->dyn[u] = 0;
                     continue;
                 }
-                cand(w, p, r);
+                cand(w, p, r, DF_TS_DYN);
             }
         }
         if (rt->kw && (rt->kw_users || rt->combo_users)) {
@@ -1187,7 +1457,7 @@ void df_worker_process(struct df_worker *w, struct rte_mbuf **pkts, uint16_t n, 
             for (unsigned u = 0; u < sh->nusers; u++) {
                 uint32_t r = f->info_best[u];
                 if (df_ridx_valid(r) && df_meta(sh, r)->inc == f->info_inc[u])
-                    cand(w, p, r);
+                    cand(w, p, r, DF_TS_INFO | DF_TS_CACHED);
             }
             for (unsigned a = 0; a < f->ninfo_atoms; a++)
                 add_atom(p, f->info_atoms[a]);

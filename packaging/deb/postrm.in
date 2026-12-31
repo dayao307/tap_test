@@ -1,0 +1,40 @@
+#!/bin/sh
+# dfwd 软件包 postrm（由 CMake 从 packaging/deb/postrm.in 生成）。
+# remove：保留 @DF_CONFDIR@（dfwd.json 是 conffile，tokens.env）和 @DF_STATEDIR@（规则日志）。
+# purge：dpkg 已删掉 conffile，这里再删 token、规则日志、整个配置目录和 systemctl enable 留下的链接。
+set -e
+
+reload_systemd() {
+    if [ -d /run/systemd/system ] && command -v systemctl > /dev/null 2>&1; then
+        systemctl daemon-reload || true
+    fi
+}
+
+case "$1" in
+    remove)
+        reload_systemd
+        ;;
+    purge)
+        rm -f "@DF_CONFDIR@/tokens.env"
+        # 目录名是 CMake 检查过的 .../dfwd，这里再确认一次再整目录删除
+        case "@DF_CONFDIR@" in
+            */dfwd) rm -rf "@DF_CONFDIR@" ;;
+        esac
+        rm -rf "@DF_STATEDIR@"
+        # 单元文件已随软件包删除，systemctl disable 不再可用，直接删 enable 建的符号链接
+        for wants in /etc/systemd/system/*.wants /etc/systemd/system/*.requires; do
+            if [ -L "$wants/dfwd.service" ]; then
+                rm -f "$wants/dfwd.service"
+            fi
+        done
+        reload_systemd
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+    *)
+        echo "postrm called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

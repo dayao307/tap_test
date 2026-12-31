@@ -9,6 +9,7 @@
  * Content-Length 和 chunk 大小都有上限检查。
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -68,6 +69,9 @@ struct body {
 
 static struct opts O;
 
+/* 退出前的清理（import 失败时回滚）；执行前先清空，清理过程中再出错就直接退出 */
+static void (*die_hook)(void);
+
 static void die(int code, const char *fmt, ...) __attribute__((format(printf, 2, 3), noreturn));
 static void die(int code, const char *fmt, ...)
 {
@@ -78,6 +82,11 @@ static void die(int code, const char *fmt, ...)
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
+    if (die_hook) {
+        void (*h)(void) = die_hook;
+        die_hook = NULL;
+        h();
+    }
     exit(code);
 }
 
@@ -651,20 +660,17 @@ static int valid_token(const char *t)
     return 1;
 }
 
-/* 执行一个请求并输出结果，返回进程退出码 */
-static int do_request(const char *method, const char *target, const struct body *b)
+/* 连接、发送请求、读到响应头；网络或协议错误时退出。调用方读响应体并关闭 c->fd */
+static void req_start(struct conn *c, struct resp *r, const char *method, const char *target, const struct body *b)
 {
-    struct conn c;
-    struct resp r;
-    struct buf hb = {.max = 16384}, eb = {.max = ERR_BODY_MAX}, pb = {.max = PRETTY_BODY_MAX};
-    struct out_ctx oc = {.last = -1};
-    int v6 = strchr(O.host, ':') != NULL, rc, expect, early_close = 0;
+    struct buf hb = {.max = 16384};
+    int v6 = strchr(O.host, ':') != NULL, expect, early_close = 0;
     char line[1024];
 
-    memset(&c, 0, sizeof(c));
-    c.fd = -1;
-    c.deadline = now_ms() + (int64_t)O.timeout_s * 1000;
-    if (connect_to(&c, O.host, O.port, c.deadline) < 0)
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+    c->deadline = now_ms() + (int64_t)O.timeout_s * 1000;
+    if (connect_to(c, O.host, O.port, c->deadline) < 0)
         die(EXIT_IO, "connect %s%s%s:%s: %s", v6 ? "[" : "", O.host, v6 ? "]" : "", O.port,
             strerror(errno));
 
@@ -694,43 +700,79 @@ static int do_request(const char *method, const char *target, const struct body 
         fprintf(stderr, "> %s %s (%s%zu body bytes)\n", method, target, expect ? "expect-100, " : "",
                 b->has ? b->len : 0);
 
-    if (send_all(&c, hb.p, hb.len) < 0)
+    if (send_all(c, hb.p, hb.len) < 0)
         die(EXIT_IO, "send: %s", strerror(errno));
     free(hb.p);
 
     if (expect) {
         /* 等 100 Continue；服务端直接给最终响应（如 413）时不再发送请求体 */
         int64_t until = now_ms() + EXPECT_WAIT_MS;
-        struct pollfd pf = {.fd = c.fd, .events = POLLIN};
+        struct pollfd pf = {.fd = c->fd, .events = POLLIN};
         int64_t left = until - now_ms();
         int pr = poll(&pf, 1, left > 0 ? (int)left : 0);
 
         if (pr > 0) {
-            if (read_head(&c, &r, method, 1) < 0)
+            if (read_head(c, r, method, 1) < 0)
                 die(EXIT_IO, "bad response: %s", strerror(errno));
-            if (r.status >= 200)
+            if (r->status >= 200)
                 goto have_head;   /* 最终响应（如 413）：不再发送请求体 */
             if (O.verbose)
-                fprintf(stderr, "< HTTP %d (continue)\n", r.status);
+                fprintf(stderr, "< HTTP %d (continue)\n", r->status);
         }
         /* 收到 100 Continue 或等待超时（RFC 9110 允许直接发送）：发送请求体 */
     }
-    if (body_send(&c, b) < 0) {
+    if (body_send(c, b) < 0) {
         if (errno != EPIPE && errno != ECONNRESET)
             die(EXIT_IO, "send: %s", strerror(errno));
         early_close = 1;       /* 服务端提前关闭：尽量读出它的错误响应 */
     }
-    if (read_head(&c, &r, method, 0) < 0) {
+    if (read_head(c, r, method, 0) < 0) {
         if (early_close)
             die(EXIT_IO, "server closed the connection while receiving the request body");
         die(EXIT_IO, "bad response: %s", strerror(errno));
     }
 have_head:
     if (O.verbose) {
-        fprintf(stderr, "< HTTP %d ", r.status);
-        put_sanitized(stderr, r.reason, strlen(r.reason), 64);
+        fprintf(stderr, "< HTTP %d ", r->status);
+        put_sanitized(stderr, r->reason, strlen(r->reason), 64);
         fputc('\n', stderr);
     }
+}
+
+/*
+ * 执行一个请求，响应体收进 out（最多 out->max 字节，超出返回 -2）。返回 HTTP 状态码；
+ * 状态 >= 400 时打印错误（quiet 时不打印）。网络或协议错误时退出。导入等多步命令用。
+ */
+static int api_call(const char *method, const char *target, const struct body *b, struct buf *out, int quiet)
+{
+    struct conn c;
+    struct resp r;
+    int rc;
+
+    req_start(&c, &r, method, target, b);
+    out->len = 0;
+    out->truncated = 0;
+    rc = read_body(&c, &r, sink_buf, out);
+    close(c.fd);
+    if (rc == -1)
+        die(EXIT_IO, "%s %s: reading response: %s", method, target, strerror(errno));
+    if (r.status >= 400 && !quiet)
+        report_error(&r, out);
+    if (rc == -2 || out->truncated)
+        return -2;
+    return r.status;
+}
+
+/* 执行一个请求并输出结果，返回进程退出码 */
+static int do_request(const char *method, const char *target, const struct body *b)
+{
+    struct conn c;
+    struct resp r;
+    struct buf eb = {.max = ERR_BODY_MAX}, pb = {.max = PRETTY_BODY_MAX};
+    struct out_ctx oc = {.last = -1};
+    int rc;
+
+    req_start(&c, &r, method, target, b);
     if (r.status >= 400) {
         /* 错误响应体读不全也照样报告状态码 */
         (void)read_body(&c, &r, sink_buf, &eb);
@@ -837,6 +879,43 @@ static void body_file(struct body *b, const char *path)
     }
 }
 
+/* 整个文件读进内存（"-" 为标准输入），最多 max 字节 */
+static char *read_small(const char *path, size_t max, size_t *len)
+{
+    struct buf m = {.max = max};
+    static char tmp[IO_CHUNK];
+    int fd = strcmp(path, "-") == 0 ? STDIN_FILENO : open(path, O_RDONLY | O_CLOEXEC);
+
+    if (fd < 0)
+        die(EXIT_IO, "%s: %s", path, strerror(errno));
+    for (;;) {
+        ssize_t r = read(fd, tmp, sizeof(tmp));
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0)
+            die(EXIT_IO, "%s: read: %s", path, strerror(errno));
+        if (r == 0)
+            break;
+        if (buf_put(&m, tmp, (size_t)r) < 0)
+            die(EXIT_IO, "%s: out of memory", path);
+        if (m.truncated)
+            die(EXIT_IO, "%s: larger than %zu bytes", path, max);
+    }
+    if (fd != STDIN_FILENO)
+        close(fd);
+    if (buf_put(&m, "", 0) < 0)
+        die(EXIT_IO, "%s: out of memory", path);
+    *len = m.len;
+    return m.p;
+}
+
+static const char *skip_ws(const char *p, const char *end)
+{
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+        p++;
+    return p;
+}
+
 /* ---------------- URL 拼装 ---------------- */
 
 static void url_seg(struct buf *u, const char *s)
@@ -882,16 +961,758 @@ static void rule_id_arg(const char *s)
     num_arg("rule id", s, 1, 0xfffffffeu);
 }
 
+/* ---------------- JSON 值序列化 ---------------- */
+
+static void jv_emit(struct df_jw *w, const struct df_jval *v)
+{
+    char b[48];
+
+    switch (v->type) {
+    case DF_JFALSE: df_jw_bool(w, 0); break;
+    case DF_JTRUE: df_jw_bool(w, 1); break;
+    case DF_JNUM:
+        if (v->is_int) {
+            df_jw_int(w, v->inum);
+        } else {
+            int n = snprintf(b, sizeof(b), "%.17g", v->u.num);
+            df_jw_raw(w, b, (size_t)n);
+        }
+        break;
+    case DF_JSTR: df_jw_strn(w, v->u.str, v->n); break;
+    case DF_JARR:
+        df_jw_arr(w);
+        for (uint32_t i = 0; i < v->n; i++)
+            jv_emit(w, &v->u.kids[i]);
+        df_jw_arr_end(w);
+        break;
+    case DF_JOBJ:
+        df_jw_obj(w);
+        for (uint32_t i = 0; i < v->n; i++) {
+            df_jw_key(w, v->u.kids[i].key);
+            jv_emit(w, &v->u.kids[i]);
+        }
+        df_jw_obj_end(w);
+        break;
+    default: df_jw_null(w); break;
+    }
+}
+
+/* 序列化成新分配的字符串（比较、请求体用） */
+static char *jv_text(const struct df_jval *v)
+{
+    struct df_jw w;
+    char *s;
+
+    df_jw_init(&w);
+    jv_emit(&w, v);
+    if (w.oom || w.buf == NULL)
+        die(EXIT_IO, "out of memory");
+    s = w.buf;
+    return s;
+}
+
+/* "a.b.c.d:port" 或 "[v6]:port" */
+static void endpoint_arg(const char *s, char *ip, size_t iplen, uint16_t *port)
+{
+    const char *colon, *h = s;
+    size_t hl;
+    unsigned char tmp[16];
+
+    if (s[0] == '[') {
+        const char *e = strchr(s, ']');
+        if (e == NULL || e[1] != ':')
+            die(EXIT_USAGE, "bad endpoint '%s' (want ip:port or [ipv6]:port)", s);
+        h = s + 1;
+        hl = (size_t)(e - h);
+        colon = e + 1;
+    } else {
+        colon = strrchr(s, ':');
+        if (colon == NULL || strchr(s, ':') != colon)
+            die(EXIT_USAGE, "bad endpoint '%s' (want ip:port or [ipv6]:port)", s);
+        hl = (size_t)(colon - s);
+    }
+    if (hl == 0 || hl >= iplen)
+        die(EXIT_USAGE, "bad endpoint '%s'", s);
+    memcpy(ip, h, hl);
+    ip[hl] = '\0';
+    if (inet_pton(s[0] == '[' ? AF_INET6 : AF_INET, ip, tmp) != 1)
+        die(EXIT_USAGE, "bad address in '%s'", s);
+    *port = (uint16_t)num_arg("port", colon + 1, 0, 65535);
+}
+
+/* ---------------- netflow set key=value ---------------- */
+
+static int parse_bool_word(const char *s, int *v)
+{
+    static const char *const t[] = {"true", "on", "yes", "1"}, *const f[] = {"false", "off", "no", "0"};
+
+    for (size_t i = 0; i < DF_ARRAY_SIZE(t); i++) {
+        if (strcasecmp(s, t[i]) == 0)
+            return *v = 1, 0;
+        if (strcasecmp(s, f[i]) == 0)
+            return *v = 0, 0;
+    }
+    return -1;
+}
+
+/* 一个 key=value 写成 JSON 字段（取值范围由 dfwd 按配置文件规则检查） */
+static void netflow_kv(struct df_jw *w, const char *kv)
+{
+    const char *eq = strchr(kv, '=');
+    char key[32];
+    size_t kl = eq ? (size_t)(eq - kv) : 0;
+    const char *v = eq ? eq + 1 : "";
+    int bv;
+
+    if (eq == NULL || kl == 0 || kl >= sizeof(key))
+        die(EXIT_USAGE, "netflow set: expected key=value, got '%s'", kv);
+    memcpy(key, kv, kl);
+    key[kl] = '\0';
+    df_jw_key(w, key);
+    if (strcmp(key, "enabled") == 0) {
+        if (parse_bool_word(v, &bv) < 0)
+            die(EXIT_USAGE, "netflow set: enabled must be true or false");
+        df_jw_bool(w, bv);
+    } else if (strcmp(key, "version") == 0) {
+        if (strcasecmp(v, "ipfix") == 0)
+            df_jw_str(w, "ipfix");
+        else
+            df_jw_uint(w, num_arg("version", v, 0, 255));
+    } else if (strcmp(key, "collectors") == 0) {
+        /* 逗号分隔的 ip:port，空值表示没有采集器 */
+        const char *p = v;
+        df_jw_arr(w);
+        while (*p) {
+            const char *c = strchr(p, ',');
+            size_t n = c ? (size_t)(c - p) : strlen(p);
+            if (n)
+                df_jw_strn(w, p, n);
+            p += n + (c != NULL);
+        }
+        df_jw_arr_end(w);
+    } else if (strcmp(key, "active_timeout") == 0 || strcmp(key, "source_id") == 0 ||
+               strcmp(key, "template_interval") == 0) {
+        df_jw_uint(w, num_arg(key, v, 0, UINT32_MAX));
+    } else {
+        die(EXIT_USAGE, "netflow set: unknown key '%s' (enabled, version, collectors, active_timeout, source_id, "
+            "template_interval)", key);
+    }
+}
+
+/* ---------------- export ---------------- */
+
+struct file_sink {
+    FILE    *f;
+    uint64_t bytes, lines;
+    char     tail[3];      /* 最后 3 个字节，检查 "]}\n" */
+};
+
+static int sink_file(void *ctx, const char *p, size_t n)
+{
+    struct file_sink *s = ctx;
+
+    if (n == 0)
+        return 0;
+    if (fwrite(p, 1, n, s->f) != n)
+        return -1;
+    s->bytes += n;
+    for (size_t i = 0; i < n; i++)
+        s->lines += p[i] == '\n';
+    if (n >= 3) {
+        memcpy(s->tail, p + n - 3, 3);
+    } else {
+        memmove(s->tail, s->tail + n, 3 - n);
+        memcpy(s->tail + 3 - n, p, n);
+    }
+    return 0;
+}
+
+/* GET /users/{u}/export 流式写到文件（先写 <file>.part，完整收到后改名）或标准输出 */
+static int cmd_export(const char *user, const char *type, const char *out)
+{
+    struct buf u = {.max = 65536}, eb = {.max = ERR_BODY_MAX};
+    struct file_sink fs;
+    struct body b;
+    struct conn c;
+    struct resp r;
+    char part[4096];
+    int rc, to_file = out && strcmp(out, "-") != 0;
+
+    memset(&b, 0, sizeof(b));
+    b.fd = -1;
+    memset(&fs, 0, sizeof(fs));
+    user_path(&u, user, "/export");
+    if (type) {
+        int t = df_rule_type_parse(type);
+        if (t <= DF_RT_NONE || t >= DF_RT_ATOM)
+            die(EXIT_USAGE, "--type must be exact/mask/keyword/host/url/sni/combo");
+        url_lit(&u, "?type=");
+        url_seg(&u, type);
+    }
+    if (u.truncated || u.p == NULL)
+        die(EXIT_USAGE, "request path too long");
+    fs.f = stdout;
+    if (to_file) {
+        if ((size_t)snprintf(part, sizeof(part), "%s.part", out) >= sizeof(part))
+            die(EXIT_USAGE, "output file name too long");
+        fs.f = fopen(part, "wb");
+        if (fs.f == NULL)
+            die(EXIT_IO, "%s: %s", part, strerror(errno));
+    }
+    req_start(&c, &r, "GET", u.p, &b);
+    free(u.p);
+    if (r.status >= 400) {
+        (void)read_body(&c, &r, sink_buf, &eb);
+        report_error(&r, &eb);
+        free(eb.p);
+        close(c.fd);
+        if (to_file) {
+            fclose(fs.f);
+            unlink(part);
+        }
+        return EXIT_HTTP;
+    }
+    rc = read_body(&c, &r, sink_file, &fs);
+    close(c.fd);
+    if (rc == 0 && (fs.bytes < 3 || memcmp(fs.tail, "]}\n", 3) != 0)) {
+        rc = -1;
+        errno = EPROTO;
+    }
+    if (rc == 0 && (fflush(fs.f) != 0 || ferror(fs.f)))
+        rc = -2;
+    if (to_file) {
+        if (fclose(fs.f) != 0 && rc == 0)
+            rc = -2;
+        if (rc != 0)
+            unlink(part);
+        else if (rename(part, out) < 0)
+            die(EXIT_IO, "rename %s: %s", part, strerror(errno));
+    }
+    if (rc == -2)
+        die(EXIT_IO, "write %s: %s", to_file ? out : "stdout", strerror(errno));
+    if (rc < 0)
+        die(EXIT_IO, "export incomplete (%" PRIu64 " bytes received): %s", fs.bytes, strerror(errno));
+    if (to_file) {
+        struct df_jw w;
+        df_jw_init(&w);
+        df_jw_obj(&w);
+        df_jw_kstr(&w, "file", out);
+        df_jw_kuint(&w, "bytes", fs.bytes);
+        df_jw_kuint(&w, "rules", fs.lines >= 3 ? fs.lines - 3 : 0);
+        df_jw_obj_end(&w);
+        if (w.buf)
+            puts(w.buf);
+        df_jw_free(&w);
+    }
+    return 0;
+}
+
+/* ---------------- import ---------------- */
+
+#define IMP_LINE_MAX    ((size_t)16 << 20)     /* 一条规则一行，单行上限 */
+#define IMP_WHOLE_MAX   ((size_t)256 << 20)    /* 非逐行格式的文件整体解析，大小上限 */
+#define IMP_DEL_BATCH   10000u
+
+struct imp {
+    const char *user;
+    char       *base;            /* /api/v1/users/<u>（已编码） */
+    unsigned    batch;
+    int         no_commit;
+    struct buf  resp;            /* 响应体 */
+    struct buf  req;             /* 正在攒的一批规则 {"rules":[...]} */
+    unsigned    nreq;            /* 这一批的规则数 */
+    uint32_t   *bx;              /* 这一批里的精确规则号 */
+    unsigned    nbx;
+    uint32_t   *xids;            /* 已经提交成功（立即生效）的精确规则号，失败时删除 */
+    size_t      nx, capx;
+    char       *old_config;      /* 导入前的用户配置，失败时恢复 */
+    int         config_changed;
+    uint64_t    rules, batches, line;
+    unsigned    encaps_created;
+    int64_t     t0;
+};
+
+static struct imp IMP;
+
+static char *imp_url(const char *rest)
+{
+    struct buf u = {.max = 65536};
+
+    url_lit(&u, IMP.base);
+    url_lit(&u, rest);
+    if (u.truncated || u.p == NULL)
+        die(EXIT_USAGE, "request path too long");
+    return u.p;
+}
+
+/* 调一个接口，响应体在 IMP.resp；返回状态码（>= 400 时已打印错误） */
+static int imp_call(const char *method, const char *rest, const char *body, size_t len)
+{
+    struct body b;
+    char *url = imp_url(rest);
+    int st;
+
+    if (body)
+        body_mem(&b, body, len);
+    else {
+        memset(&b, 0, sizeof(b));
+        b.fd = -1;
+    }
+    st = api_call(method, url, &b, &IMP.resp, 0);
+    free(url);
+    if (st == -2)
+        die(EXIT_IO, "%s %s: response too large", method, rest);
+    return st;
+}
+
+static struct df_jdoc *imp_json(void)
+{
+    char err[128];
+    struct df_jdoc *d = df_json_parse(IMP.resp.p ? IMP.resp.p : "", IMP.resp.len, err, sizeof(err));
+
+    if (d == NULL || df_json_root(d)->type != DF_JOBJ)
+        die(EXIT_IO, "bad response from server: %s", err);
+    return d;
+}
+
+/* 失败时撤销本次导入：回滚暂存的规则、删除已生效的精确规则、恢复用户配置 */
+static void imp_undo(void)
+{
+    size_t del = 0, failed = 0;
+    int cfg = 0;
+
+    if (imp_call("POST", "/rollback", NULL, 0) >= 400)
+        failed++;
+    for (size_t off = 0; off < IMP.nx; off += IMP_DEL_BATCH) {
+        size_t n = IMP.nx - off < IMP_DEL_BATCH ? IMP.nx - off : IMP_DEL_BATCH;
+        struct df_jw w;
+
+        df_jw_init(&w);
+        df_jw_obj(&w);
+        df_jw_key(&w, "ids");
+        df_jw_arr(&w);
+        for (size_t i = 0; i < n; i++)
+            df_jw_uint(&w, IMP.xids[off + i]);
+        df_jw_arr_end(&w);
+        df_jw_obj_end(&w);
+        if (w.oom || imp_call("POST", "/rules/delete", w.buf, w.len) >= 400)
+            failed++;
+        else
+            del += n;
+        df_jw_free(&w);
+    }
+    if (IMP.config_changed && IMP.old_config) {
+        if (imp_call("PUT", "/config", IMP.old_config, strlen(IMP.old_config)) >= 400)
+            failed++;
+        else
+            cfg = 1;
+    }
+    fprintf(stderr, "dfctl: import undone: staged rules rolled back, %zu exact rules deleted%s", del,
+            cfg ? ", user config restored" : "");
+    if (IMP.encaps_created)
+        fprintf(stderr, " (%u encap templates created by this import remain: templates cannot be deleted)",
+                IMP.encaps_created);
+    fputc('\n', stderr);
+    if (failed)
+        fprintf(stderr, "dfctl: %zu undo steps failed, check the user with 'dfctl user %s'\n", failed, IMP.user);
+}
+
+static void imp_fail(int code, const char *fmt, ...) __attribute__((format(printf, 2, 3), noreturn));
+static void imp_fail(int code, const char *fmt, ...)
+{
+    va_list ap;
+
+    fputs("dfctl: ", stderr);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    die_hook = NULL;
+    imp_undo();
+    exit(code);
+}
+
+/* 导入前检查：目标用户没有未提交的修改；保存当前配置；封装模板冲突检查 */
+static void imp_check(const struct df_jval *config, const struct df_jval *encaps)
+{
+    struct df_jdoc *d, *de;
+    const struct df_jval *root, *have;
+    int64_t pend;
+
+    if (imp_call("GET", "", NULL, 0) >= 400)
+        exit(EXIT_HTTP);
+    d = imp_json();
+    root = df_json_root(d);
+    pend = df_json_int(root, "pending", -1);
+    if (pend != 0) {
+        fprintf(stderr, "dfctl: user %s has %" PRId64 " uncommitted changes; commit or rollback them before importing\n",
+                IMP.user, pend);
+        exit(EXIT_HTTP);
+    }
+    if (config) {
+        struct df_jw w;
+        const struct df_jval *en = df_json_get(root, "enabled"), *da = df_json_get(root, "default_action");
+
+        df_jw_init(&w);
+        df_jw_obj(&w);
+        if (en) {
+            df_jw_key(&w, "enabled");
+            jv_emit(&w, en);
+        }
+        if (da) {
+            df_jw_key(&w, "default_action");
+            jv_emit(&w, da);
+        }
+        df_jw_obj_end(&w);
+        if (w.oom)
+            die(EXIT_IO, "out of memory");
+        IMP.old_config = w.buf;
+    }
+    df_json_free(d);
+    if (encaps == NULL || encaps->type != DF_JARR || encaps->n == 0)
+        return;
+    if (imp_call("GET", "/encaps", NULL, 0) >= 400)
+        exit(EXIT_HTTP);
+    de = imp_json();
+    have = df_json_get(df_json_root(de), "encaps");
+    for (uint32_t i = 0; i < encaps->n; i++) {
+        const struct df_jval *e = &encaps->u.kids[i];
+        const char *name = df_json_str(e, "name", NULL);
+
+        if (e->type != DF_JOBJ || name == NULL)
+            die(EXIT_USAGE, "encaps[%u]: needs \"name\"", i);
+        for (uint32_t k = 0; have && have->type == DF_JARR && k < have->n; k++) {
+            const struct df_jval *h = &have->u.kids[k];
+            const char *hn = df_json_str(h, "name", NULL);
+            char *f1, *f2;
+            int same;
+
+            if (hn == NULL || strcmp(hn, name) != 0)
+                continue;
+            f1 = df_json_get(e, "fields") ? jv_text(df_json_get(e, "fields")) : strdup("[]");
+            f2 = df_json_get(h, "fields") ? jv_text(df_json_get(h, "fields")) : strdup("[]");
+            same = f1 && f2 && strcmp(f1, f2) == 0 && df_json_str(e, "hex", NULL) && df_json_str(h, "hex", NULL) &&
+                   strcasecmp(df_json_str(e, "hex", ""), df_json_str(h, "hex", "")) == 0;
+            free(f1);
+            free(f2);
+            if (!same) {
+                fprintf(stderr, "dfctl: encap template '%s' already exists on user %s with different content "
+                        "(templates cannot be changed); nothing was imported\n", name, IMP.user);
+                exit(EXIT_HTTP);
+            }
+            e = NULL;               /* 已存在且相同：不用新建 */
+            break;
+        }
+        if (e) {
+            char *t = jv_text(e);
+            die_hook = imp_undo;
+            if (imp_call("POST", "/encaps", t, strlen(t)) >= 400)
+                imp_fail(EXIT_HTTP, "creating encap template '%s' failed", name);
+            IMP.encaps_created++;
+            free(t);
+        }
+    }
+    df_json_free(de);
+}
+
+static void imp_config(const struct df_jval *config)
+{
+    char *t;
+
+    if (config == NULL)
+        return;
+    if (config->type != DF_JOBJ)
+        imp_fail(EXIT_USAGE, "\"config\" must be an object");
+    t = jv_text(config);
+    die_hook = imp_undo;
+    IMP.config_changed = 1;
+    if (imp_call("PUT", "/config", t, strlen(t)) >= 400)
+        imp_fail(EXIT_HTTP, "applying the user config failed");
+    free(t);
+}
+
+/* 发出攒好的一批（不提交）；成功后记下其中的精确规则号 */
+static void imp_flush(void)
+{
+    int st;
+
+    if (IMP.nreq == 0)
+        return;
+    buf_put(&IMP.req, "]}", 2);
+    if (IMP.req.truncated || IMP.req.p == NULL)
+        imp_fail(EXIT_IO, "out of memory");
+    die_hook = imp_undo;
+    st = imp_call("POST", "/rules", IMP.req.p, IMP.req.len);
+    if (st >= 400)
+        imp_fail(EXIT_HTTP, "batch %" PRIu64 " (rules %" PRIu64 "..%" PRIu64 ", up to input line %" PRIu64 ") rejected",
+                 IMP.batches + 1, IMP.rules + 1, IMP.rules + IMP.nreq, IMP.line);
+    if (IMP.nx + IMP.nbx > IMP.capx) {
+        size_t nc = IMP.capx ? IMP.capx * 2 : 65536;
+        uint32_t *nx;
+        while (nc < IMP.nx + IMP.nbx)
+            nc *= 2;
+        nx = realloc(IMP.xids, nc * sizeof(uint32_t));
+        if (nx == NULL)
+            imp_fail(EXIT_IO, "out of memory");
+        IMP.xids = nx;
+        IMP.capx = nc;
+    }
+    memcpy(IMP.xids + IMP.nx, IMP.bx, IMP.nbx * sizeof(uint32_t));
+    IMP.nx += IMP.nbx;
+    IMP.rules += IMP.nreq;
+    IMP.batches++;
+    if (O.verbose)
+        fprintf(stderr, "dfctl: import: %" PRIu64 " rules sent\n", IMP.rules);
+    IMP.nreq = 0;
+    IMP.nbx = 0;
+    IMP.req.len = 0;
+}
+
+/* 一条规则（JSON 对象文本）加入当前批次 */
+static void imp_rule(const char *txt, size_t len, const struct df_jval *v)
+{
+    const char *type = df_json_str(v, "type", "");
+
+    if (v->type != DF_JOBJ)
+        imp_fail(EXIT_USAGE, "line %" PRIu64 ": a rule must be a JSON object", IMP.line);
+    if (IMP.nreq == 0)
+        buf_put(&IMP.req, "{\"rules\":[", 10);
+    else
+        buf_put(&IMP.req, ",", 1);
+    buf_put(&IMP.req, txt, len);
+    if (strcmp(type, "exact") == 0) {
+        const struct df_jval *id = df_json_get(v, "id");
+        uint64_t x = 0;
+        if (id && id->type == DF_JNUM && id->is_int && id->inum > 0 && id->inum <= 0xfffffffeLL)
+            x = (uint64_t)id->inum;
+        else if (id && id->type == DF_JSTR)
+            (void)parse_u64_dec(id->u.str, &x);
+        if (x == 0 || x > 0xfffffffeu)
+            imp_fail(EXIT_USAGE, "line %" PRIu64 ": exact rule without a valid \"id\"", IMP.line);
+        IMP.bx[IMP.nbx++] = (uint32_t)x;
+    }
+    IMP.nreq++;
+    if (IMP.nreq >= IMP.batch)
+        imp_flush();
+}
+
+static void imp_finish(void)
+{
+    double ms;
+
+    imp_flush();
+    if (!IMP.no_commit && imp_call("POST", "/commit", NULL, 0) >= 400)
+        imp_fail(EXIT_HTTP, "commit failed");
+    die_hook = NULL;
+    ms = (double)(now_ms() - IMP.t0);
+    {
+        struct df_jw w;
+        df_jw_init(&w);
+        df_jw_obj(&w);
+        df_jw_kstr(&w, "user", IMP.user);
+        df_jw_kuint(&w, "rules", IMP.rules);
+        df_jw_kuint(&w, "exact", IMP.nx);
+        df_jw_kuint(&w, "batches", IMP.batches);
+        df_jw_kuint(&w, "encaps_created", IMP.encaps_created);
+        df_jw_kbool(&w, "config", IMP.config_changed);
+        df_jw_kbool(&w, "committed", !IMP.no_commit);
+        df_jw_kuint(&w, "ms", (uint64_t)ms);
+        df_jw_obj_end(&w);
+        if (w.buf)
+            puts(w.buf);
+        df_jw_free(&w);
+    }
+}
+
+/* 读一行（去掉行尾 \r\n），返回长度；EOF 返回 -1 */
+static ssize_t imp_getline(FILE *f, struct buf *l)
+{
+    char chunk[65536];
+
+    l->len = 0;
+    for (;;) {
+        size_t n;
+        if (fgets(chunk, sizeof(chunk), f) == NULL) {
+            if (ferror(f))
+                imp_fail(EXIT_IO, "read error: %s", strerror(errno));
+            break;
+        }
+        n = strlen(chunk);
+        if (buf_put(l, chunk, n) < 0 || l->truncated)
+            imp_fail(EXIT_IO, "line %" PRIu64 " longer than %zu bytes", IMP.line + 1, l->max);
+        if (n && chunk[n - 1] == '\n')
+            break;
+    }
+    if (l->len == 0 && feof(f))
+        return -1;
+    IMP.line++;
+    while (l->len && (l->p[l->len - 1] == '\n' || l->p[l->len - 1] == '\r'))
+        l->p[--l->len] = '\0';
+    return (ssize_t)l->len;
+}
+
+/* 逐行格式：第一行（已读）是对象开头，然后 "rules":[、每行一条规则、最后 ]} */
+static void imp_lines(FILE *f, struct buf *l, const struct df_jval *head)
+{
+    int closed = 0;
+
+    imp_check(df_json_get(head, "config"), df_json_get(head, "encaps"));
+    imp_config(df_json_get(head, "config"));
+    die_hook = imp_undo;
+    while (imp_getline(f, l) >= 0) {
+        const char *p = l->p, *end = l->p + l->len;
+        struct df_jdoc *d;
+        char err[128];
+
+        p = skip_ws(p, end);
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
+            end--;
+        if (p == end)
+            continue;
+        if (closed)
+            imp_fail(EXIT_USAGE, "line %" PRIu64 ": data after the closing ]}", IMP.line);
+        if (end - p == 2 && memcmp(p, "]}", 2) == 0) {
+            closed = 1;
+            continue;
+        }
+        if (end[-1] == ',')
+            end--;
+        d = df_json_parse(p, (size_t)(end - p), err, sizeof(err));
+        if (d == NULL)
+            imp_fail(EXIT_USAGE, "line %" PRIu64 ": %s", IMP.line, err);
+        imp_rule(p, (size_t)(end - p), df_json_root(d));
+        df_json_free(d);
+    }
+    if (!closed)
+        imp_fail(EXIT_USAGE, "file ends without the closing ]} (truncated export?)");
+    imp_finish();
+}
+
+/* 其他格式（add 接受的：单个规则、规则数组、{"rules":[...]}，或整体解析的导出文件） */
+static void imp_whole(FILE *f, struct buf *all)
+{
+    static char tmp[IO_CHUNK];
+    const struct df_jval *root, *rules = NULL, *config = NULL, *encaps = NULL;
+    struct df_jdoc *d;
+    char err[128];
+    size_t n;
+
+    while ((n = fread(tmp, 1, sizeof(tmp), f)) > 0)
+        if (buf_put(all, tmp, n) < 0 || all->truncated)
+            die(EXIT_IO, "input larger than %zu bytes: use the line format written by 'dfctl export'", all->max);
+    if (ferror(f))
+        die(EXIT_IO, "read error: %s", strerror(errno));
+    d = df_json_parse(all->p ? all->p : "", all->len, err, sizeof(err));
+    if (d == NULL)
+        die(EXIT_USAGE, "not an export file and not valid JSON: %s", err);
+    root = df_json_root(d);
+    if (root->type == DF_JARR) {
+        rules = root;
+    } else if (root->type == DF_JOBJ && df_json_get(root, "rules")) {
+        rules = df_json_get(root, "rules");
+        config = df_json_get(root, "config");
+        encaps = df_json_get(root, "encaps");
+        if (rules->type != DF_JARR)
+            die(EXIT_USAGE, "\"rules\" must be an array");
+    } else if (root->type != DF_JOBJ) {
+        die(EXIT_USAGE, "input must be a rule object, an array of rules or {\"rules\":[...]}");
+    }
+    imp_check(config, encaps);
+    imp_config(config);
+    die_hook = imp_undo;
+    for (uint32_t i = 0; i < (rules ? rules->n : 1); i++) {
+        const struct df_jval *v = rules ? &rules->u.kids[i] : root;
+        char *t = jv_text(v);
+        IMP.line = i + 1;
+        imp_rule(t, strlen(t), v);
+        free(t);
+    }
+    imp_finish();
+    df_json_free(d);
+}
+
+static int cmd_import(const char *user, const char *file, const char *batch, int no_commit)
+{
+    struct buf base = {.max = 65536}, line = {.max = IMP_LINE_MAX}, all = {.max = IMP_WHOLE_MAX};
+    FILE *f = strcmp(file, "-") == 0 ? stdin : fopen(file, "rb");
+    ssize_t n;
+
+    memset(&IMP, 0, sizeof(IMP));
+    IMP.user = user;
+    IMP.batch = batch ? (unsigned)num_arg("--batch", batch, 1, 1000000) : 5000;
+    IMP.no_commit = no_commit;
+    IMP.resp.max = (size_t)16 << 20;
+    IMP.req.max = SIZE_MAX / 2;
+    IMP.t0 = now_ms();
+    IMP.bx = malloc(sizeof(uint32_t) * IMP.batch);
+    if (IMP.bx == NULL)
+        die(EXIT_IO, "out of memory");
+    user_path(&base, user, "");
+    IMP.base = base.p;
+    if (f == NULL)
+        die(EXIT_IO, "%s: %s", file, strerror(errno));
+    /* 第一个非空行决定格式 */
+    while ((n = imp_getline(f, &line)) == 0)
+        ;
+    if (n > 0) {
+        const char *p = skip_ws(line.p, line.p + line.len), *end = line.p + line.len;
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
+            end--;
+        if (end - p > 2 && *p == '{' && end[-1] == ',') {
+            /* 导出文件的第一行：把结尾的逗号换成 } 就是一个完整对象 */
+            struct buf h = {.max = IMP_LINE_MAX + 2};
+            struct df_jdoc *d;
+            char err[128];
+            buf_put(&h, p, (size_t)(end - p - 1));
+            buf_put(&h, "}", 1);
+            d = h.p ? df_json_parse(h.p, h.len, err, sizeof(err)) : NULL;
+            if (d && strcmp(df_json_str(df_json_root(d), "format", ""), "dfwd-export") == 0) {
+                struct buf l2 = {.max = IMP_LINE_MAX};
+                while ((n = imp_getline(f, &l2)) == 0)
+                    ;
+                if (n < 0 || strcmp(skip_ws(l2.p, l2.p + l2.len), "\"rules\":[") != 0)
+                    die(EXIT_USAGE, "%s: line %" PRIu64 " should be \"rules\":[", file, IMP.line);
+                free(l2.p);
+                imp_lines(f, &line, df_json_root(d));
+                df_json_free(d);
+                free(h.p);
+                goto done;
+            }
+            df_json_free(d);
+            free(h.p);
+        }
+        buf_put(&all, line.p, line.len);
+        buf_put(&all, "\n", 1);
+    }
+    imp_whole(f, &all);
+done:
+    if (f != stdin)
+        fclose(f);
+    free(line.p);
+    free(all.p);
+    free(IMP.base);
+    free(IMP.bx);
+    free(IMP.xids);
+    free(IMP.resp.p);
+    free(IMP.req.p);
+    free(IMP.old_config);
+    return 0;
+}
+
 /* ---------------- 命令 ---------------- */
 
 struct cargs {
     const char *pos[256];
     int         npos;
-    int         commit;
+    int         commit, no_commit, tcp, udp;
     const char *type, *offset, *limit, *top, *rule;
+    const char *file, *output, *batch, *user, *payload, *host, *sni;
 };
 
-/* allowed：允许的选项字母组合（c=--commit t=--type o=--offset l=--limit p=--top r=--rule） */
+/*
+ * allowed：允许的选项字母组合（c=--commit t=--type o=--offset l=--limit p=--top r=--rule
+ * f=--file O=-o/--output b=--batch n=--no-commit u=--user T=--tcp/--udp P=--payload H=--host S=--sni）
+ */
 static void parse_cargs(int argc, char **argv, const char *allowed, struct cargs *a)
 {
     int only_pos = 0;
@@ -918,6 +1739,24 @@ static void parse_cargs(int argc, char **argv, const char *allowed, struct cargs
         }
         if (strcmp(s, "--commit") == 0) {
             k = 'c';
+        } else if (strcmp(s, "--no-commit") == 0) {
+            k = 'n';
+        } else if (strcmp(s, "--tcp") == 0 || strcmp(s, "--udp") == 0) {
+            k = 'T';
+        } else if (strcmp(s, "--file") == 0) {
+            k = 'f'; slot = &a->file;
+        } else if (strcmp(s, "-o") == 0 || strcmp(s, "--output") == 0) {
+            k = 'O'; slot = &a->output;
+        } else if (strcmp(s, "--batch") == 0) {
+            k = 'b'; slot = &a->batch;
+        } else if (strcmp(s, "--user") == 0) {
+            k = 'u'; slot = &a->user;
+        } else if (strcmp(s, "--payload") == 0) {
+            k = 'P'; slot = &a->payload;
+        } else if (strcmp(s, "--host") == 0) {
+            k = 'H'; slot = &a->host;
+        } else if (strcmp(s, "--sni") == 0) {
+            k = 'S'; slot = &a->sni;
         } else if (strcmp(s, "--type") == 0) {
             k = 't'; slot = &a->type;
         } else if (strcmp(s, "--offset") == 0) {
@@ -931,8 +1770,14 @@ static void parse_cargs(int argc, char **argv, const char *allowed, struct cargs
         }
         if (k == 0 || strchr(allowed, k) == NULL)
             die(EXIT_USAGE, "unknown option '%s' for this command (see dfctl -h)", s);
-        if (k == 'c') {
-            a->commit = 1;
+        if (k == 'c' || k == 'n') {
+            *(k == 'c' ? &a->commit : &a->no_commit) = 1;
+            continue;
+        }
+        if (k == 'T') {
+            if (a->tcp || a->udp)
+                die(EXIT_USAGE, "give only one of --tcp and --udp");
+            *(strcmp(s, "--tcp") == 0 ? &a->tcp : &a->udp) = 1;
             continue;
         }
         if (i + 1 >= argc)
@@ -977,10 +1822,12 @@ static void usage(FILE *f)
           "  status | workers | users | snapshot\n"
           "  user <u>\n"
           "  add <u> <file.json|-> [--commit]        rule object, array or {\"rules\":[...]}\n"
+          "  update <u> <file.json|-> [--commit]     change rules in place (same id and type)\n"
           "  list <u> [--type T] [--offset N] [--limit N]\n"
           "  get <u> <id>\n"
           "  del <u> <id>... [--commit]\n"
-          "  prio <u> <id> <prio>\n"
+          "  prio <u> <id> <prio> [<id> <prio> ...]  one or more priority changes\n"
+          "  prio <u> --file items.json              [{\"id\":..,\"prio\":..}, ...] or {\"items\":[...]}\n"
           "  commit <u> | rollback <u>\n"
           "  stats <u> [ids...] [--top N]\n"
           "  clear-stats <u> [ids...]\n"
@@ -988,6 +1835,17 @@ static void usage(FILE *f)
           "  dyn-clear <u> [--rule id]\n"
           "  encap <u> [file.json]                   create a template (no file: list templates)\n"
           "  config <u> <file.json>\n"
+          "  export <u> [--type T] [-o file]         published rules, user config and encaps (streamed)\n"
+          "  import <u> <file|-> [--batch N] [--no-commit]\n"
+          "                                          read an export (line by line) or any 'add' input;\n"
+          "                                          on failure: rollback, delete added exact rules\n"
+          "  netflow                                 show NetFlow settings\n"
+          "  netflow set <file.json> | key=value...  enabled= version=5|9|10|ipfix collectors=ip:port,...\n"
+          "                                          active_timeout= source_id= template_interval=\n"
+          "  flow <sip> <dip> <sport> <dport> <proto>   look up a flow in the workers' flow tables\n"
+          "  flows --top N                           the N largest flows by bytes (N <= 100)\n"
+          "  trace <file.json|-> [--user U]          run test packets through a probe worker\n"
+          "  trace --tcp|--udp <sip>:<sport> <dip>:<dport> [--payload STR] [--host H] [--sni S] [--user U]\n"
           "  raw <METHOD> <path> [body|@file|@-]\n"
           "\n"
           "exit status: 0 ok, 1 HTTP error (>= 400), 2 usage error, 3 network/protocol/file error\n",
@@ -1146,19 +2004,66 @@ int main(int argc, char **argv)
             ids_json(&w, a.pos + 1, a.npos - 1);
             body_mem(&b, w.buf, w.len);
         }
-    } else if (strcmp(cmd, "prio") == 0) {
-        parse_cargs(nargs, args, "", &a);
-        need_pos(&a, 3, 3, "prio <u> <id> <prio>");
-        rule_id_arg(a.pos[1]);
+    } else if (strcmp(cmd, "update") == 0) {
+        parse_cargs(nargs, args, "c", &a);
+        need_pos(&a, 2, 2, "update <u> <file.json|-> [--commit]");
         method = "PUT";
-        user_path(&u, a.pos[0], "/rules/");
-        url_lit(&u, a.pos[1]);
-        url_lit(&u, "/prio");
-        df_jw_init(&w);
-        df_jw_obj(&w);
-        df_jw_kuint(&w, "prio", num_arg("prio", a.pos[2], 0, DF_PRIO_MAX));
-        df_jw_obj_end(&w);
-        body_mem(&b, w.buf, w.len);
+        user_path(&u, a.pos[0], a.commit ? "/rules?commit=1" : "/rules");
+        body_file(&b, a.pos[1]);
+    } else if (strcmp(cmd, "prio") == 0) {
+        static const char pu[] = "prio <u> <id> <prio> [<id> <prio> ...] | prio <u> --file items.json";
+        parse_cargs(nargs, args, "f", &a);
+        if (a.file ? a.npos != 1 : (a.npos < 3 || a.npos % 2 == 0))
+            die(EXIT_USAGE, "usage: dfctl %s", pu);
+        if (a.npos == 3) {
+            /* 单条：PUT /rules/{id}/prio */
+            rule_id_arg(a.pos[1]);
+            method = "PUT";
+            user_path(&u, a.pos[0], "/rules/");
+            url_lit(&u, a.pos[1]);
+            url_lit(&u, "/prio");
+            df_jw_init(&w);
+            df_jw_obj(&w);
+            df_jw_kuint(&w, "prio", num_arg("prio", a.pos[2], 0, DF_PRIO_MAX));
+            df_jw_obj_end(&w);
+            body_mem(&b, w.buf, w.len);
+        } else {
+            /* 批量：POST /prio {"items":[...]}，文件可以是数组或 {"items":[...]} */
+            method = "POST";
+            user_path(&u, a.pos[0], "/prio");
+            df_jw_init(&w);
+            if (a.file) {
+                size_t len;
+                char *txt = read_small(a.file, (size_t)64 << 20, &len);
+                const char *p = skip_ws(txt, txt + len);
+                if (p < txt + len && *p == '[') {
+                    df_jw_obj(&w);
+                    df_jw_key(&w, "items");
+                    df_jw_raw(&w, txt, len);
+                    df_jw_obj_end(&w);
+                } else if (p < txt + len && *p == '{') {
+                    df_jw_raw(&w, txt, len);
+                } else {
+                    die(EXIT_USAGE, "%s: must be [{\"id\":..,\"prio\":..}, ...] or {\"items\":[...]}", a.file);
+                }
+                free(txt);
+            } else {
+                df_jw_obj(&w);
+                df_jw_key(&w, "items");
+                df_jw_arr(&w);
+                for (int k = 1; k + 1 < a.npos; k += 2) {
+                    df_jw_obj(&w);
+                    df_jw_kuint(&w, "id", num_arg("rule id", a.pos[k], 1, 0xfffffffeu));
+                    df_jw_kuint(&w, "prio", num_arg("prio", a.pos[k + 1], 0, DF_PRIO_MAX));
+                    df_jw_obj_end(&w);
+                }
+                df_jw_arr_end(&w);
+                df_jw_obj_end(&w);
+            }
+            if (w.oom)
+                die(EXIT_IO, "out of memory");
+            body_mem(&b, w.buf, w.len);
+        }
     } else if (strcmp(cmd, "commit") == 0 || strcmp(cmd, "rollback") == 0) {
         parse_cargs(nargs, args, "", &a);
         need_pos(&a, 1, 1, cmd[0] == 'c' ? "commit <u>" : "rollback <u>");
@@ -1221,6 +2126,106 @@ int main(int argc, char **argv)
             method = "POST";
             body_file(&b, a.pos[1]);
         }
+    } else if (strcmp(cmd, "trace") == 0) {
+        static const char tu[] = "trace <file.json|-> [--user U] | trace --tcp|--udp <sip>:<sport> <dip>:<dport> "
+                                 "[--payload STR] [--host H] [--sni S] [--user U]";
+        parse_cargs(nargs, args, "uTPHS", &a);
+        method = "POST";
+        if (a.user)
+            user_path(&u, a.user, "/trace");
+        else
+            url_lit(&u, "/api/v1/trace");
+        if (a.tcp || a.udp) {
+            char ip[2][INET6_ADDRSTRLEN];
+            uint16_t port[2];
+            if (a.npos != 2 || (a.host != NULL) + (a.sni != NULL) + (a.payload != NULL) > 1)
+                die(EXIT_USAGE, "usage: dfctl %s (give at most one of --payload/--host/--sni)", tu);
+            if (a.udp && (a.host || a.sni))
+                die(EXIT_USAGE, "--host and --sni need --tcp");
+            for (int k = 0; k < 2; k++)
+                endpoint_arg(a.pos[k], ip[k], sizeof(ip[k]), &port[k]);
+            df_jw_init(&w);
+            df_jw_obj(&w);
+            df_jw_kstr(&w, "sip", ip[0]);
+            df_jw_kuint(&w, "sport", port[0]);
+            df_jw_kstr(&w, "dip", ip[1]);
+            df_jw_kuint(&w, "dport", port[1]);
+            df_jw_kstr(&w, "proto", a.tcp ? "tcp" : "udp");
+            if (a.payload) {
+                struct buf pl = {.max = 65536};
+                buf_put(&pl, "str:", 4);
+                buf_put(&pl, a.payload, strlen(a.payload));
+                if (pl.truncated || pl.p == NULL)
+                    die(EXIT_USAGE, "--payload too long");
+                df_jw_kstr(&w, "payload", pl.p);
+                free(pl.p);
+            } else if (a.host) {
+                df_jw_key(&w, "http");
+                df_jw_obj(&w);
+                df_jw_kstr(&w, "host", a.host);
+                df_jw_obj_end(&w);
+            } else if (a.sni) {
+                df_jw_kstr(&w, "tls_sni", a.sni);
+            }
+            df_jw_obj_end(&w);
+            if (w.oom)
+                die(EXIT_IO, "out of memory");
+            body_mem(&b, w.buf, w.len);
+        } else {
+            if (a.npos != 1 || a.payload || a.host || a.sni)
+                die(EXIT_USAGE, "usage: dfctl %s", tu);
+            body_file(&b, a.pos[0]);
+        }
+    } else if (strcmp(cmd, "flow") == 0) {
+        static const char *const keys[] = {"?sip=", "&dip=", "&sport=", "&dport=", "&proto="};
+        parse_cargs(nargs, args, "", &a);
+        need_pos(&a, 5, 5, "flow <sip> <dip> <sport> <dport> <proto>");
+        num_arg("sport", a.pos[2], 0, 65535);
+        num_arg("dport", a.pos[3], 0, 65535);
+        url_lit(&u, "/api/v1/flows");
+        for (int k = 0; k < 5; k++) {
+            url_lit(&u, keys[k]);
+            url_seg(&u, a.pos[k]);
+        }
+    } else if (strcmp(cmd, "flows") == 0) {
+        parse_cargs(nargs, args, "p", &a);
+        need_pos(&a, 0, 0, "flows --top N");
+        if (a.top == NULL)
+            die(EXIT_USAGE, "usage: dfctl flows --top N");
+        num_arg("--top", a.top, 1, 100);
+        url_lit(&u, "/api/v1/flows?top=");
+        url_lit(&u, a.top);
+    } else if (strcmp(cmd, "netflow") == 0) {
+        static const char nu[] = "netflow | netflow set <file.json> | netflow set key=value ...";
+        parse_cargs(nargs, args, "", &a);
+        url_lit(&u, "/api/v1/system/netflow");
+        if (a.npos == 0) {
+            method = "GET";
+        } else if (strcmp(a.pos[0], "set") == 0 && a.npos >= 2) {
+            method = "PUT";
+            if (a.npos == 2 && strchr(a.pos[1], '=') == NULL) {
+                body_file(&b, a.pos[1]);
+            } else {
+                df_jw_init(&w);
+                df_jw_obj(&w);
+                for (int k = 1; k < a.npos; k++)
+                    netflow_kv(&w, a.pos[k]);
+                df_jw_obj_end(&w);
+                if (w.oom)
+                    die(EXIT_IO, "out of memory");
+                body_mem(&b, w.buf, w.len);
+            }
+        } else {
+            die(EXIT_USAGE, "usage: dfctl %s", nu);
+        }
+    } else if (strcmp(cmd, "export") == 0) {
+        parse_cargs(nargs, args, "tO", &a);
+        need_pos(&a, 1, 1, "export <u> [--type T] [-o file]");
+        return cmd_export(a.pos[0], a.type, a.output);
+    } else if (strcmp(cmd, "import") == 0) {
+        parse_cargs(nargs, args, "bn", &a);
+        need_pos(&a, 2, 2, "import <u> <file|-> [--batch N] [--no-commit]");
+        return cmd_import(a.pos[0], a.pos[1], a.batch, a.no_commit);
     } else if (strcmp(cmd, "config") == 0) {
         parse_cargs(nargs, args, "", &a);
         need_pos(&a, 2, 2, "config <u> <file.json>");

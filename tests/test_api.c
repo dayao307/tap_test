@@ -32,6 +32,12 @@
 #include "test_env.h"
 #include "test_main.h"
 
+/*
+ * netflow 段的解析（df_config_parse_netflow）在 df_config.c 里，属于 df_runtime 库；
+ * CMake 里 test_api 只链接 df_api，这里直接把它编译进来（REST 接口复用同一套校验）。
+ */
+#include "ctrl/df_config.c"
+
 int t_fail;
 int t_checks;
 
@@ -42,7 +48,7 @@ int t_checks;
 static struct df_app A;
 static struct rte_mempool *MP;
 static uint32_t NOW = 100;
-static char JDIR[400], JDIR2[400];
+static char JDIR[400], JDIR2[400], JDIR3[400];
 
 static unsigned NCAP;
 static uint16_t CAP_PORT[64];
@@ -86,6 +92,9 @@ static int env_up(const char *dir)
     strcpy(A.cfg.admin_token, ADM);
     snprintf(A.cfg.data_dir, sizeof(A.cfg.data_dir), "%s", dir);
     A.cfg.max_body = 1 << 20;
+    A.cfg.nf.version = 9;                    /* 与 df_config_defaults 一致 */
+    A.cfg.nf.tmpl_interval = 60;
+    A.cfg.nf_active_timeout = 60;
 
     sh->nports = 3;
     strcpy(sh->port_name[0], "in0");
@@ -121,7 +130,7 @@ static int env_up(const char *dir)
     memset(&sc, 0, sizeof(sc));
     sc.nusers = 2;
     sc.lim = (struct df_store_limits){1000, 1000, 1000, 100, 100, 100, 100, 50};
-    sc.nworkers = 1;
+    sc.nworkers = 2;                         /* worker 0 + 探测 worker */
     sc.kw_engine = DF_KWE_AUTO;
     sc.socket = SOCKET_ID_ANY;
     A.store = df_store_create(sh, &sc, &e);
@@ -134,6 +143,7 @@ static int env_up(const char *dir)
     wc.flow_capacity = 4096;
     wc.mp = MP;
     wc.reasm_bufs = 16;
+    wc.nf_ring_size = 16384;                 /* 与 dfwd 一致：NetFlow ring 一直创建 */
     wc.tx_fn = tx_capture;
     wc.manual_time = 1;
     A.w[0] = df_worker_create(sh, &wc, &e);
@@ -145,6 +155,10 @@ static int env_up(const char *dir)
     A.worker_lcore[0] = 3;
     A.start_ms = now_ms() - 5000;
     df_worker_set_time(A.w[0], NOW);
+    if (df_trace_init(&A, &e) < 0) {
+        fprintf(stderr, "trace: %s\n", e.msg);
+        return -1;
+    }
     if (df_api_init(&A, &e) < 0) {
         fprintf(stderr, "df_api_init: %s\n", e.msg);
         return -1;
@@ -154,7 +168,10 @@ static int env_up(const char *dir)
 
 static void env_down(void)
 {
+    df_nf_stop(A.nf);
+    A.nf = NULL;
     df_api_close(&A);
+    df_trace_close(&A);
     df_worker_free(A.w[0]);
     df_store_free(A.store);
     df_exact_free(A.sh.exact);
@@ -365,6 +382,21 @@ static void jv_canon(struct df_jw *w, const struct df_jval *v)
     }
 }
 
+static char *jv_dup_canon(const struct df_jval *v)
+{
+    struct df_jw w;
+    char *s;
+
+    df_jw_init(&w);
+    if (v)
+        jv_canon(&w, v);
+    else
+        df_jw_null(&w);
+    s = strdup(w.buf ? w.buf : "null");
+    df_jw_free(&w);
+    return s;
+}
+
 static int cmp_str(const void *x, const void *y)
 {
     return strcmp(*(char *const *)x, *(char *const *)y);
@@ -499,7 +531,8 @@ static void test_errors(void)
     EXPECT(404, "GET", "/api/v1/a/b/c/d/e/f/g/h/i/j", ADM, NULL);
     EXPECT(405, "DELETE", "/api/v1/status", ADM, NULL);
     EXPECT(405, "GET", "/api/v1/snapshot", ADM, NULL);
-    EXPECT(405, "PUT", "/api/v1/users/0/rules", ADM, "{}");
+    EXPECT(400, "PUT", "/api/v1/users/0/rules", ADM, "{}");         /* 批量修改：不是合法规则 */
+    EXPECT(405, "POST", "/api/v1/users/0/rules/1", ADM, "{}");
     EXPECT(405, "GET", "/api/v1/users/0/commit", ADM, NULL);
     EXPECT(405, "GET", "/api/v1/users/0/rules/delete", ADM, NULL);
     EXPECT(405, "POST", "/api/v1/users/0/config", ADM, "{}");
@@ -1122,6 +1155,217 @@ static void test_status(void)
     rfree(&r);
 }
 
+/* ---------------- 用例：规则原地修改 ---------------- */
+
+static void send_udp(uint32_t sip, uint32_t dip, uint16_t sp, uint16_t dp, const char *payload)
+{
+    struct pb p;
+
+    pb_init(&p);
+    pb_eth(&p, 0x0800);
+    pb_ipv4(&p, 17, sip, dip);
+    pb_udp(&p, sp, dp);
+    if (payload)
+        pb_payload(&p, payload);
+    pb_finish(&p);
+    send_pkt(&p);
+}
+
+/* 发一个 UDP 报文，返回输出端口（没有输出返回 -1，多于一个返回 -2） */
+static int udp_out(uint16_t dport)
+{
+    NCAP = 0;
+    send_udp(IP4(10, 51, 0, 1), IP4(10, 51, 0, 2), 777, dport, "x");
+    return NCAP == 0 ? -1 : NCAP > 1 ? -2 : CAP_PORT[0];
+}
+
+static int tcp_out(uint32_t sip, uint32_t dip, uint16_t sp, uint16_t dp)
+{
+    NCAP = 0;
+    send_tcp(sip, dip, sp, dp, "x");
+    return NCAP == 0 ? -1 : NCAP > 1 ? -2 : CAP_PORT[0];
+}
+
+#define X500B(dport, port) "\"type\":\"exact\",\"prio\":20,\"sip\":\"10.50.0.1\",\"dip\":\"10.50.0.2\",\"sport\":1," \
+                           "\"dport\":" #dport ",\"proto\":\"tcp\",\"action\":{\"port\":\"" port "\"}"
+#define X500(dport, port)  "{" X500B(dport, port) "}"
+#define X500I(dport, port) "{\"id\":500," X500B(dport, port) "}"
+#define M501(dport, port) "{\"id\":501,\"type\":\"mask\",\"prio\":30,\"dport\":" #dport ",\"proto\":\"udp\"," \
+                          "\"action\":{\"port\":\"" port "\"}}"
+
+static void test_replace(void)
+{
+    struct rsp r;
+    const char *err;
+
+    /* 用户 1 的默认动作会输出所有报文，测试期间禁用，输出端口只反映用户 0 */
+    EXPECT(200, "PUT", "/api/v1/users/1/config", ADM, "{\"enabled\":false}");
+
+    /* 精确规则：改五元组和动作，立即生效（请求体省略 id） */
+    EXPECT(200, "POST", "/api/v1/users/0/rules", T0, X500I(2, "out1"));
+    CHECK_EQ(tcp_out(IP4(10, 50, 0, 1), IP4(10, 50, 0, 2), 1, 2), 1);
+    CHECK_EQ(req(&r, "PUT", "/api/v1/users/0/rules/500", T0, X500(3, "out2")), 200);
+    CHECK_EQ(jint(r.root, "updated"), 1);
+    CHECK_EQ(jbool(r.root, "immediate"), 1);
+    CHECK_EQ(jbool(r.root, "committed"), 0);
+    CHECK_EQ(jint(r.root, "pending"), 0);
+    rfree(&r);
+    req(&r, "GET", "/api/v1/users/0/rules/500", T0, NULL);
+    CHECK_EQ(jint(r.root, "dport"), 3);
+    CHECK_STR(jstr(r.root, "action.port"), "out2");
+    CHECK_STR(jstr(r.root, "state"), "live");
+    CHECK_EQ(jint(r.root, "stats.pkts"), 0);   /* 统计 100ms 写回一次，这里还没有 flush */
+    rfree(&r);
+    CHECK_EQ(tcp_out(IP4(10, 50, 0, 1), IP4(10, 50, 0, 2), 1, 3), 2);
+    CHECK_EQ(tcp_out(IP4(10, 50, 0, 1), IP4(10, 50, 0, 2), 1, 2), -1);   /* 旧五元组（同一条流）不再命中 */
+    df_worker_stats_flush(A.w[0]);
+    req(&r, "GET", "/api/v1/users/0/rules/500", T0, NULL);
+    CHECK_EQ(jint(r.root, "stats.pkts"), 2);   /* 规则下标不变，替换前后的命中都记在这条规则上 */
+    rfree(&r);
+
+    /* 带掩码规则：只改动作立即生效；改匹配条件先暂存，提交前旧版本继续生效 */
+    EXPECT(200, "POST", "/api/v1/users/0/rules?commit=1", T0, M501(5010, "out1"));
+    CHECK_EQ(udp_out(5010), 1);
+    CHECK_EQ(req(&r, "PUT", "/api/v1/users/0/rules/501", T0, M501(5010, "out2")), 200);
+    CHECK_EQ(jbool(r.root, "immediate"), 1);
+    CHECK_EQ(jint(r.root, "pending"), 0);
+    rfree(&r);
+    CHECK_EQ(udp_out(5010), 2);
+    CHECK_EQ(req(&r, "PUT", "/api/v1/users/0/rules/501", T0, M501(5011, "out2")), 200);
+    CHECK_EQ(jbool(r.root, "immediate"), 0);
+    CHECK_EQ(jint(r.root, "pending"), 1);
+    rfree(&r);
+    req(&r, "GET", "/api/v1/users/0/rules/501", T0, NULL);
+    CHECK_STR(jstr(r.root, "state"), "pending_update");
+    CHECK_EQ(jint(r.root, "dport"), 5011);              /* 查询返回新版本 */
+    rfree(&r);
+    req(&r, "GET", "/api/v1/users/0/rules?type=mask&limit=1000", T0, NULL);
+    {
+        unsigned seen = 0;
+        for (unsigned i = 0; i < jlen(r.root, "rules"); i++) {
+            char p[32];
+            snprintf(p, sizeof(p), "rules.%u.id", i);
+            seen += jint(r.root, p) == 501;
+        }
+        CHECK_EQ(seen, 1);                               /* 列表里每个规则号只出现一次 */
+    }
+    rfree(&r);
+    CHECK_EQ(udp_out(5010), 2);
+    CHECK_EQ(udp_out(5011), -1);
+    EXPECT(200, "POST", "/api/v1/users/0/commit", T0, NULL);
+    CHECK_EQ(udp_out(5011), 2);
+    CHECK_EQ(udp_out(5010), -1);
+    req(&r, "GET", "/api/v1/users/0/rules/501", T0, NULL);
+    CHECK_STR(jstr(r.root, "state"), "live");
+    rfree(&r);
+    /* 回滚恢复旧版本 */
+    EXPECT(200, "PUT", "/api/v1/users/0/rules/501", T0, M501(5012, "out1"));
+    EXPECT(200, "POST", "/api/v1/users/0/rollback", T0, NULL);
+    req(&r, "GET", "/api/v1/users/0/rules/501", T0, NULL);
+    CHECK_STR(jstr(r.root, "state"), "live");
+    CHECK_EQ(jint(r.root, "dport"), 5011);
+    CHECK_STR(jstr(r.root, "action.port"), "out2");
+    rfree(&r);
+    CHECK_EQ(udp_out(5011), 2);
+
+    /* 错误路径 */
+    EXPECT(404, "PUT", "/api/v1/users/0/rules/99999", T0, X500(3, "out1"));
+    CHECK_EQ(req(&r, "PUT", "/api/v1/users/0/rules/501", T0,
+                 "{\"type\":\"keyword\",\"pattern\":\"str:ABC\",\"action\":{\"port\":\"out1\"}}"), 400);
+    CHECK(jstr(r.root, "error") && strstr(jstr(r.root, "error"), "type cannot be changed"));
+    rfree(&r);
+    CHECK_EQ(req(&r, "PUT", "/api/v1/users/0/rules/502", T0, M501(5011, "out1")), 400);
+    CHECK(jstr(r.root, "error") && strstr(jstr(r.root, "error"), "does not match"));
+    rfree(&r);
+    EXPECT(400, "PUT", "/api/v1/users/0/rules/501", T0, "[" M501(5011, "out1") "]");
+    EXPECT(400, "PUT", "/api/v1/users/0/rules/501", T0, "{\"id\":501,\"type\":\"mask\",\"dprot\":1,\"action\":{\"port\":\"out1\"}}");
+    EXPECT(400, "PUT", "/api/v1/users/0/rules/501", T0, "{\"id\":501,");
+    EXPECT(400, "PUT", "/api/v1/users/0/rules/abc", T0, M501(5011, "out1"));
+    EXPECT(400, "PUT", "/api/v1/users/0/rules/501?commit=x", T0, M501(5011, "out1"));
+    EXPECT(400, "PUT", "/api/v1/users/0/rules/501", T0, "");
+    EXPECT(403, "PUT", "/api/v1/users/0/rules/501", T1, M501(5011, "out1"));
+    EXPECT(403, "PUT", "/api/v1/users/0/rules", T1, "[" M501(5011, "out1") "]");
+    EXPECT(200, "DELETE", "/api/v1/users/0/rules/501", T0, NULL);
+    CHECK_EQ(req(&r, "PUT", "/api/v1/users/0/rules/501", T0, M501(5013, "out1")), 409);
+    CHECK(jstr(r.root, "error") && strstr(jstr(r.root, "error"), "pending deletion"));
+    rfree(&r);
+    EXPECT(200, "POST", "/api/v1/users/0/rollback", T0, NULL);
+    EXPECT(400, "PUT", "/api/v1/users/0/rules", T0, "[" M501(5013, "out1") "," M501(5014, "out1") "]");   /* 重复 */
+    EXPECT(400, "PUT", "/api/v1/users/0/rules", T0, "[]");
+    EXPECT(400, "PUT", "/api/v1/users/0/rules", T0, "{\"rules\":5}");
+
+    /* 批量：第三条五元组冲突，前两条（一条暂存、一条立即生效）都改回去 */
+    EXPECT(200, "POST", "/api/v1/users/0/rules", T0,
+           "{\"id\":502,\"type\":\"exact\",\"sip\":\"10.50.0.3\",\"dip\":\"10.50.0.4\",\"sport\":1,\"dport\":2,"
+           "\"proto\":6,\"action\":{\"port\":\"out1\"}}");
+    CHECK_EQ(req(&r, "PUT", "/api/v1/users/0/rules", T0,
+                 "[" M501(5013, "out1") "," X500I(3, "out1") ","
+                 "{\"id\":502,\"type\":\"exact\",\"sip\":\"10.50.0.1\",\"dip\":\"10.50.0.2\",\"sport\":1,\"dport\":3,"
+                 "\"proto\":6,\"action\":{\"port\":\"out1\"}}]"), 409);
+    err = jstr(r.root, "error");
+    CHECK(err && strstr(err, "rule #3") && strstr(err, "id 502") && strstr(err, "already used by rule 500"));
+    rfree(&r);
+    req(&r, "GET", "/api/v1/users/0/rules/501", T0, NULL);
+    CHECK_STR(jstr(r.root, "state"), "live");
+    CHECK_EQ(jint(r.root, "dport"), 5011);
+    rfree(&r);
+    req(&r, "GET", "/api/v1/users/0/rules/500", T0, NULL);
+    CHECK_STR(jstr(r.root, "action.port"), "out2");
+    rfree(&r);
+    req(&r, "GET", "/api/v1/users/0", T0, NULL);
+    CHECK_EQ(jint(r.root, "pending"), 0);
+    rfree(&r);
+    CHECK_EQ(tcp_out(IP4(10, 50, 0, 1), IP4(10, 50, 0, 2), 1, 3), 2);
+    /* 用户已有别的暂存修改时：撤销不能用回滚，那条暂存修改要保留 */
+    EXPECT(200, "POST", "/api/v1/users/0/rules", T0, "{\"id\":503,\"type\":\"mask\",\"dport\":5030,\"action\":{\"port\":\"out1\"}}");
+    CHECK_EQ(req(&r, "PUT", "/api/v1/users/0/rules", T0,
+                 "{\"rules\":[" M501(5014, "out1") ",{\"id\":502,\"type\":\"exact\",\"sip\":\"10.50.0.1\","
+                 "\"dip\":\"10.50.0.2\",\"sport\":1,\"dport\":3,\"proto\":6,\"action\":{\"port\":\"out1\"}}]}"), 409);
+    rfree(&r);
+    req(&r, "GET", "/api/v1/users/0/rules/503", T0, NULL);
+    CHECK_STR(jstr(r.root, "state"), "pending_add");
+    rfree(&r);
+    req(&r, "GET", "/api/v1/users/0/rules/501", T0, NULL);
+    CHECK_EQ(jint(r.root, "dport"), 5011);                /* 内容已改回 */
+    rfree(&r);
+    CHECK_EQ(udp_out(5011), 2);
+    EXPECT(200, "POST", "/api/v1/users/0/rollback", T0, NULL);
+    EXPECT(404, "GET", "/api/v1/users/0/rules/503", T0, NULL);
+
+    /* 批量 + 提交 */
+    CHECK_EQ(req(&r, "PUT", "/api/v1/users/0/rules?commit=1", T0,
+                 "{\"rules\":[" M501(5015, "out1") "," X500I(3, "out2") "]}"), 200);
+    CHECK_EQ(jint(r.root, "updated"), 2);
+    CHECK_EQ(jbool(r.root, "immediate"), 0);
+    CHECK_EQ(jbool(r.root, "committed"), 1);
+    CHECK(jp(r.root, "build_ms") != NULL);
+    CHECK_EQ(jint(r.root, "pending"), 0);
+    rfree(&r);
+    CHECK_EQ(udp_out(5015), 1);
+    /* 提交失败（关键字编译出错）：本次修改全部撤销 */
+    EXPECT(200, "POST", "/api/v1/users/0/rules?commit=1", T0,
+           "{\"id\":504,\"type\":\"keyword\",\"pattern\":\"str:REPLKW\",\"action\":{\"port\":\"out1\"}}");
+    CHECK_EQ(req(&r, "PUT", "/api/v1/users/0/rules?commit=1", T0,
+                 "[" M501(5016, "out1") ",{\"id\":504,\"type\":\"keyword\",\"pattern\":\"hex:41\",\"mask\":\"hex:00\","
+                 "\"action\":{\"port\":\"out1\"}}]"), 400);
+    CHECK(jstr(r.root, "error") && strstr(jstr(r.root, "error"), "none of the 2 rules were changed"));
+    rfree(&r);
+    req(&r, "GET", "/api/v1/users/0/rules/504", T0, NULL);
+    CHECK_STR(jstr(r.root, "state"), "live");
+    CHECK(jstr(r.root, "pattern") && strstr(jstr(r.root, "pattern"), "5245504c4b57") != NULL);   /* "REPLKW" */
+    rfree(&r);
+    req(&r, "GET", "/api/v1/users/0/rules/501", T0, NULL);
+    CHECK_EQ(jint(r.root, "dport"), 5015);
+    CHECK_STR(jstr(r.root, "state"), "live");
+    rfree(&r);
+    req(&r, "GET", "/api/v1/users/0", T0, NULL);
+    CHECK_EQ(jint(r.root, "pending"), 0);
+    rfree(&r);
+    /* 管理员可以改任何用户的规则 */
+    EXPECT(200, "PUT", "/api/v1/users/alice/rules/501", ADM, M501(5015, "out2"));
+    EXPECT(200, "PUT", "/api/v1/users/1/config", ADM, "{\"enabled\":true}");
+}
+
 /* ---------------- 用例：持久化 ---------------- */
 
 static void env_restart(const char *dir)
@@ -1194,19 +1438,19 @@ static unsigned scan_journal(const char *path, void (*fn)(const struct df_jval *
 
 struct jstat {
     uint8_t  added[1024];      /* 出现在 add 操作里的规则号（< 1024） */
-    unsigned ops[8];           /* add del prio commit rollback encap config 其他 */
+    unsigned ops[9];           /* add del prio commit rollback encap config replace 其他 */
     int      proto_normalized;
     int      encap_e1;
 };
 
 static void jstat_cb(const struct df_jval *v, void *ctx)
 {
-    static const char *const names[] = {"add", "del", "prio", "commit", "rollback", "encap", "config"};
+    static const char *const names[] = {"add", "del", "prio", "commit", "rollback", "encap", "config", "replace"};
     struct jstat *s = ctx;
     const char *op = df_json_str(v, "op", "");
-    unsigned k = 7;
+    unsigned k = 8;
 
-    for (unsigned i = 0; i < 7; i++)
+    for (unsigned i = 0; i < 8; i++)
         if (strcmp(op, names[i]) == 0)
             k = i;
     s->ops[k]++;
@@ -1350,13 +1594,14 @@ static void test_journal_format(void)
     CHECK(!s.added[5] && !s.added[8] && !s.added[61] && !s.added[62]);   /* 失败的请求不写日志 */
     CHECK(s.proto_normalized);                                            /* "tcp" -> 6 */
     CHECK(s.ops[1] >= 1 && s.ops[3] >= 3 && s.ops[4] >= 2);
-    CHECK_EQ(s.ops[7], 0);
+    CHECK(s.ops[7] >= 4);                                                 /* test_replace 的成功修改 */
+    CHECK_EQ(s.ops[8], 0);
     memset(&s, 0, sizeof(s));
     snprintf(path, sizeof(path), "%s/user1.journal", JDIR);
     CHECK(scan_journal(path, jstat_cb, &s) > 5);
     CHECK(s.encap_e1);
     CHECK_EQ(s.ops[5], 2);
-    CHECK_EQ(s.ops[6], 3);
+    CHECK_EQ(s.ops[6], 5);                    /* test_encap_config 3 次 + test_replace 2 次 */
     CHECK(s.ops[2] >= 2);
 }
 
@@ -1517,6 +1762,1049 @@ static void test_persist_basic(void)
     free(s1);
 }
 
+/* 有暂存修改（pending_update）时：原始日志回放、快照后回放，状态都一致 */
+static void test_persist_replace(void)
+{
+    char p0[512], *s1, *s2;
+    struct rsp r;
+    struct jstat js;
+
+    rm_dir(JDIR3);
+    env_restart(JDIR3);
+    snprintf(p0, sizeof(p0), "%s/user0.journal", JDIR3);
+    EXPECT(200, "POST", "/api/v1/users/0/rules?commit=1", T0,
+           "[{\"id\":1,\"type\":\"mask\",\"prio\":5,\"dport\":6001,\"proto\":\"udp\",\"action\":{\"port\":\"out1\"}},"
+           "{\"id\":2,\"type\":\"keyword\",\"pattern\":\"str:SNAPKW\",\"action\":{\"port\":\"out1\"}},"
+           "{\"id\":3,\"type\":\"exact\",\"sip\":\"10.60.0.1\",\"dip\":\"10.60.0.2\",\"sport\":1,\"dport\":2,"
+           "\"proto\":6,\"action\":{\"port\":\"out1\"}},"
+           "{\"id\":5,\"type\":\"host\",\"pattern\":\"snap.example.com\",\"action\":{\"port\":\"out1\"}}]");
+    /* 暂存：修改（匹配条件变了）、新增、删除；立即生效：精确规则改五元组、HOST 规则只改动作 */
+    EXPECT(200, "PUT", "/api/v1/users/0/rules/1", T0,
+           "{\"type\":\"mask\",\"prio\":6,\"dport\":6002,\"proto\":\"udp\",\"action\":{\"port\":\"out2\"}}");
+    EXPECT(200, "POST", "/api/v1/users/0/rules", T0, "{\"id\":4,\"type\":\"mask\",\"dport\":6004,\"action\":{\"port\":\"out1\"}}");
+    EXPECT(200, "DELETE", "/api/v1/users/0/rules/2", T0, NULL);
+    EXPECT(200, "PUT", "/api/v1/users/0/rules/3", T0,
+           "{\"type\":\"exact\",\"sip\":\"10.60.0.1\",\"dip\":\"10.60.0.2\",\"sport\":1,\"dport\":3,\"proto\":6,"
+           "\"action\":{\"port\":\"out2\"}}");
+    EXPECT(200, "PUT", "/api/v1/users/0/rules/5", T0,
+           "{\"type\":\"host\",\"pattern\":\"snap.example.com\",\"action\":{\"port\":\"out2\"}}");
+    req(&r, "GET", "/api/v1/users/0", T0, NULL);
+    CHECK_EQ(jint(r.root, "pending"), 3);
+    rfree(&r);
+    s1 = dump_state();
+
+    /* 原始日志回放 */
+    env_restart(JDIR3);
+    s2 = dump_state();
+    CHECK(same_state(s1, s2));
+    free(s2);
+    CHECK_EQ(udp_out(6001), 1);                 /* 旧版本仍然生效 */
+    CHECK_EQ(udp_out(6002), -1);
+    CHECK_EQ(tcp_out(IP4(10, 60, 0, 1), IP4(10, 60, 0, 2), 1, 3), 2);
+
+    /* 快照：配置 1 + 已发布 4（规则 1 是旧版本）+ commit 1 + 暂存的修改、新增、删除各 1 */
+    CHECK_EQ(req(&r, "POST", "/api/v1/snapshot", ADM, NULL), 200);
+    CHECK_EQ(jint(r.root, "users.0.lines"), 9);
+    rfree(&r);
+    memset(&js, 0, sizeof(js));
+    CHECK_EQ(scan_journal(p0, jstat_cb, &js), 9);
+    CHECK(js.ops[0] == 5 && js.ops[1] == 1 && js.ops[3] == 1 && js.ops[6] == 1 && js.ops[7] == 1);
+    env_restart(JDIR3);
+    s2 = dump_state();
+    CHECK(same_state(s1, s2));
+    free(s2);
+    req(&r, "GET", "/api/v1/users/0/rules/1", T0, NULL);
+    CHECK_STR(jstr(r.root, "state"), "pending_update");
+    CHECK_EQ(jint(r.root, "dport"), 6002);
+    rfree(&r);
+    CHECK_EQ(udp_out(6001), 1);
+    CHECK_EQ(udp_out(6002), -1);
+    EXPECT(200, "POST", "/api/v1/users/0/commit", T0, NULL);
+    CHECK_EQ(udp_out(6002), 2);
+    CHECK_EQ(udp_out(6001), -1);
+    EXPECT(404, "GET", "/api/v1/users/0/rules/2", T0, NULL);
+    free(s1);
+}
+
+/* ---------------- 用例：全量导出 ---------------- */
+
+/* 调导出接口并收集全部流式输出；abort_after > 0 时收到这么多段后模拟客户端断开 */
+static char *export_collect(const char *url, const char *tok, int *status, unsigned *chunks, unsigned abort_after)
+{
+    struct df_http_req rq;
+    struct df_http_resp rs;
+    struct df_jw all;
+    const char *qm = strchr(url, '?');
+    char *res;
+    int rc = 1;
+
+    memset(&rq, 0, sizeof(rq));
+    snprintf(rq.method, sizeof(rq.method), "GET");
+    if (qm) {
+        snprintf(rq.path, sizeof(rq.path), "%.*s", (int)(qm - url), url);
+        snprintf(rq.query, sizeof(rq.query), "%s", qm + 1);
+    } else {
+        snprintf(rq.path, sizeof(rq.path), "%s", url);
+    }
+    snprintf(rq.auth, sizeof(rq.auth), "Bearer %s", tok);
+    memset(&rs, 0xa5, sizeof(rs));                /* 处理函数必须自己初始化流式字段 */
+    rs.status = 0;
+    df_jw_init(&rs.body);
+    df_api_handle(&A, &rq, &rs);
+    *status = rs.status;
+    *chunks = 0;
+    df_jw_init(&all);
+    df_jw_raw(&all, rs.body.buf ? rs.body.buf : "", rs.body.len);
+    if (rs.stream) {
+        while (rc > 0) {
+            if (abort_after && *chunks >= abort_after)
+                break;
+            df_http_jw_reset(&rs.body);
+            rc = rs.stream(rs.stream_ctx, &rs.body);
+            CHECK(rc >= 0 && !rs.body.oom);
+            df_jw_raw(&all, rs.body.buf ? rs.body.buf : "", rs.body.len);
+            (*chunks)++;
+        }
+        rs.stream_done(rs.stream_ctx, rc == 0);
+    }
+    df_jw_free(&rs.body);
+    res = strdup(all.buf ? all.buf : "");
+    df_jw_free(&all);
+    return res;
+}
+
+/*
+ * 按 dfctl import 的逐行逻辑处理导出文本：第一行去掉行尾逗号补 } 是头部对象，第二行是 "rules":[，
+ * 之后每行一条规则（去掉行尾逗号），最后一行 ]}。把规则按每批 batch 条加到用户 dst（不提交），
+ * 最后提交。返回规则数，格式不对返回 -1。
+ */
+static long import_lines(const char *text, unsigned dst, unsigned batch, struct df_jdoc **head)
+{
+    const char *p = text, *nl;
+    char url[96], err[128];
+    struct df_jw b;
+    long n = 0, inbatch = 0, line = 0;
+    int closed = 0;
+
+    snprintf(url, sizeof(url), "/api/v1/users/%u/rules", dst);
+    *head = NULL;
+    df_jw_init(&b);
+    for (; (nl = strchr(p, '\n')) != NULL; p = nl + 1) {
+        size_t len = (size_t)(nl - p);
+        line++;
+        if (line == 1) {
+            char *h = malloc(len + 1);
+            if (h == NULL || len < 2 || p[len - 1] != ',') {
+                free(h);
+                return -1;
+            }
+            memcpy(h, p, len - 1);
+            h[len - 1] = '}';
+            *head = df_json_parse(h, len, err, sizeof(err));
+            free(h);
+            if (*head == NULL)
+                return -1;
+            continue;
+        }
+        if (line == 2) {
+            if (len != 9 || memcmp(p, "\"rules\":[", 9) != 0)
+                return -1;
+            continue;
+        }
+        if (closed)
+            return -1;
+        if (len == 2 && memcmp(p, "]}", 2) == 0) {
+            closed = 1;
+            continue;
+        }
+        {
+            size_t l = len && p[len - 1] == ',' ? len - 1 : len;
+            struct df_jdoc *d = df_json_parse(p, l, err, sizeof(err));
+            if (d == NULL || df_json_root(d)->type != DF_JOBJ) {
+                df_json_free(d);
+                return -1;
+            }
+            df_json_free(d);
+            df_jw_raw(&b, inbatch ? "," : "[", 1);
+            df_jw_raw(&b, p, l);
+        }
+        n++;
+        if (++inbatch == batch) {
+            df_jw_raw(&b, "]", 1);
+            if (EXPECT(200, "POST", url, ADM, b.buf) != 200)
+                return -1;
+            df_http_jw_reset(&b);
+            inbatch = 0;
+        }
+    }
+    if (*p != '\0' || !closed)
+        return -1;
+    if (inbatch) {
+        df_jw_raw(&b, "]", 1);
+        if (EXPECT(200, "POST", url, ADM, b.buf) != 200)
+            return -1;
+    }
+    df_jw_free(&b);
+    snprintf(url, sizeof(url), "/api/v1/users/%u/commit", dst);
+    EXPECT(200, "POST", url, ADM, NULL);
+    return n;
+}
+
+/* 导出文本里的规则，规范化后排序拼接（与用户、内部下标无关） */
+static char *export_rules_canon(const char *text)
+{
+    char err[128];
+    struct df_jdoc *d = df_json_parse(text, strlen(text), err, sizeof(err));
+    const struct df_jval *rules = d ? jp(df_json_root(d), "rules") : NULL;
+    struct df_jw out;
+    char **items, *res;
+
+    if (rules == NULL || rules->type != DF_JARR) {
+        df_json_free(d);
+        return strdup("?");
+    }
+    items = calloc(rules->n + 1, sizeof(char *));
+    for (uint32_t i = 0; i < rules->n; i++) {
+        struct df_jw w;
+        df_jw_init(&w);
+        jv_canon(&w, &rules->u.kids[i]);
+        items[i] = strdup(w.buf);
+        df_jw_free(&w);
+    }
+    qsort(items, rules->n, sizeof(char *), cmp_str);
+    df_jw_init(&out);
+    for (uint32_t i = 0; i < rules->n; i++) {
+        df_jw_raw(&out, items[i], strlen(items[i]));
+        df_jw_raw(&out, "\n", 1);
+        free(items[i]);
+    }
+    free(items);
+    res = strdup(out.buf ? out.buf : "");
+    df_jw_free(&out);
+    df_json_free(d);
+    return res;
+}
+
+static void test_export(void)
+{
+    struct df_jdoc *d, *head = NULL;
+    const struct df_jval *root;
+    char *t0, *t1, *c0, *c1, err[128];
+    unsigned chunks;
+    int st;
+    long n;
+
+    rm_dir(JDIR3);
+    env_restart(JDIR3);
+    /* 空用户：只有头部、"rules":[ 和 ]} */
+    t1 = export_collect("/api/v1/users/bob/export", T1, &st, &chunks, 0);
+    CHECK_EQ(st, 200);
+    CHECK(strstr(t1, ",\n\"rules\":[\n]}\n") != NULL);
+    d = df_json_parse(t1, strlen(t1), err, sizeof(err));
+    CHECK(d != NULL && jlen(df_json_root(d), "rules") == 0);
+    df_json_free(d);
+    free(t1);
+
+    EXPECT(200, "POST", "/api/v1/users/0/encaps", T0, ENCAP_E1);
+    EXPECT(200, "PUT", "/api/v1/users/0/config", T0, "{\"default_action\":{\"port\":\"out2\",\"encap\":\"e1\"}}");
+    EXPECT(200, "POST", "/api/v1/users/0/rules?commit=1", T0,
+           "[" R_EXACT1 "," R_MASK2 "," R_KW3 ","
+           "{\"id\":4,\"type\":\"exact\",\"sip\":\"2001:db8::1\",\"dip\":\"2001:db8::2\",\"sport\":5,\"dport\":6,"
+           "\"proto\":17,\"action\":{\"port\":\"out1\",\"encap\":\"e1\"}},"
+           "{\"id\":5,\"type\":\"host\",\"pattern\":\"*.exp.example.com\",\"action\":{\"port\":\"out1\"}},"
+           "{\"id\":6,\"type\":\"url\",\"match\":\"substr\",\"pattern\":\"/x?y=\\\"z\\\"\",\"action\":{\"port\":\"out1\"}},"
+           "{\"id\":7,\"type\":\"combo\",\"prio\":3,\"any\":[[{\"type\":\"keyword\",\"pattern\":\"str:MAGIC\"},"
+           "{\"type\":\"mask\",\"dport\":9000}],[{\"type\":\"sni\",\"pattern\":\"c.example.net\"},{\"type\":\"mask\",\"dport\":443,\"not\":true}]],"
+           "\"action\":{\"group\":\"g\",\"strip\":[\"vlan\"],\"sample\":4}}]");
+    add_mask_range(0, 1000, 900, 1);                       /* 超过一段（64KB），测多段输出 */
+    /* 未提交的修改：新增不导出，删除和修改导出的是数据面上还在用的旧版本 */
+    EXPECT(200, "POST", "/api/v1/users/0/rules", T0, "{\"id\":8,\"type\":\"mask\",\"dport\":8,\"action\":{\"port\":\"out1\"}}");
+    EXPECT(200, "DELETE", "/api/v1/users/0/rules/5", T0, NULL);
+    EXPECT(200, "PUT", "/api/v1/users/0/rules/2", T0, "{\"type\":\"mask\",\"prio\":50,\"dport\":81,\"action\":{\"port\":\"out2\"}}");
+
+    t0 = export_collect("/api/v1/users/0/export", T0, &st, &chunks, 0);
+    CHECK_EQ(st, 200);
+    CHECK(chunks >= 2);
+    d = df_json_parse(t0, strlen(t0), err, sizeof(err));
+    CHECK(d != NULL);
+    if (d == NULL) {
+        fprintf(stderr, "  export is not valid JSON (%s): %.300s\n", err, t0);
+        free(t0);
+        return;
+    }
+    root = df_json_root(d);
+    CHECK_STR(jstr(root, "format"), "dfwd-export");
+    CHECK_EQ(jint(root, "version"), 1);
+    CHECK_STR(jstr(root, "user"), "alice");
+    CHECK_EQ(jint(root, "index"), 0);
+    CHECK_STR(jstr(root, "type"), "all");
+    CHECK(jstr(root, "exported_at") && strlen(jstr(root, "exported_at")) == 20);
+    CHECK_EQ(jint(root, "pending"), 3);
+    CHECK_EQ(jbool(root, "config.enabled"), 1);
+    CHECK_STR(jstr(root, "config.default_action.encap"), "e1");
+    CHECK_EQ(jlen(root, "encaps"), 1);
+    CHECK_STR(jstr(root, "encaps.0.name"), "e1");
+    CHECK(jp(root, "encaps.0.id") == NULL);
+    CHECK_EQ(jlen(root, "rules"), 907);
+    {
+        int saw2 = 0, saw5 = 0, saw8 = 0;
+        const struct df_jval *rules = jp(root, "rules");
+        for (uint32_t i = 0; rules && i < rules->n; i++) {
+            long long id = jint(&rules->u.kids[i], "id");
+            CHECK(jp(&rules->u.kids[i], "state") == NULL);
+            if (id == 2) {
+                saw2 = 1;
+                CHECK_EQ(jint(&rules->u.kids[i], "dport"), 80);      /* 旧版本 */
+            }
+            saw5 |= id == 5;
+            saw8 |= id == 8;
+        }
+        CHECK(saw2 && saw5 && !saw8);
+    }
+    df_json_free(d);
+    /* 按类型 */
+    t1 = export_collect("/api/v1/users/alice/export?type=exact", ADM, &st, &chunks, 0);
+    CHECK_EQ(st, 200);
+    d = df_json_parse(t1, strlen(t1), err, sizeof(err));
+    CHECK(d && jlen(df_json_root(d), "rules") == 2 && strcmp(jstr(df_json_root(d), "type"), "exact") == 0);
+    df_json_free(d);
+    free(t1);
+    /* 错误与鉴权 */
+    t1 = export_collect("/api/v1/users/0/export?type=bogus", T0, &st, &chunks, 0);
+    CHECK_EQ(st, 400);
+    free(t1);
+    t1 = export_collect("/api/v1/users/0/export", T1, &st, &chunks, 0);
+    CHECK_EQ(st, 403);
+    CHECK_EQ(chunks, 0);
+    free(t1);
+    EXPECT(405, "POST", "/api/v1/users/0/export", ADM, "{}");
+    /* 客户端中途断开：只调用 done，不再生成 */
+    t1 = export_collect("/api/v1/users/0/export", T0, &st, &chunks, 1);
+    CHECK(st == 200 && chunks == 1);
+    free(t1);
+
+    /* 按 import 的逐行逻辑导入到用户 1（每批 100 条），再导出比较 */
+    EXPECT(200, "POST", "/api/v1/users/1/encaps", ADM, ENCAP_E1);
+    n = import_lines(t0, 1, 100, &head);
+    CHECK_EQ(n, 907);
+    CHECK(head != NULL);
+    if (head) {
+        CHECK_STR(jstr(df_json_root(head), "format"), "dfwd-export");
+        CHECK(jp(df_json_root(head), "rules") == NULL);
+        {
+            char *cfg = jv_dup_canon(jp(df_json_root(head), "config"));
+            EXPECT(200, "PUT", "/api/v1/users/1/config", ADM, cfg);
+            free(cfg);
+        }
+        df_json_free(head);
+    }
+    t1 = export_collect("/api/v1/users/1/export", ADM, &st, &chunks, 0);
+    c0 = export_rules_canon(t0);
+    c1 = export_rules_canon(t1);
+    CHECK(strcmp(c0, c1) == 0);
+    CHECK(strlen(c0) > 1000);
+    d = df_json_parse(t1, strlen(t1), err, sizeof(err));
+    CHECK(d && strcmp(jstr(df_json_root(d), "config.default_action.encap"), "e1") == 0);
+    CHECK(d && jint(df_json_root(d), "pending") == 0);
+    df_json_free(d);
+    free(c0);
+    free(c1);
+    free(t0);
+    free(t1);
+}
+
+/* ---------------- 用例：运行时修改 NetFlow ---------------- */
+
+static int udp_listen_any(uint16_t *port)
+{
+    struct sockaddr_in sa;
+    socklen_t sl = sizeof(sa);
+    struct timeval tv = {.tv_sec = 0, .tv_usec = 200000};
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+    if (fd < 0)
+        return -1;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || getsockname(fd, (struct sockaddr *)&sa, &sl) < 0) {
+        close(fd);
+        return -1;
+    }
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    *port = ntohs(sa.sin_port);
+    return fd;
+}
+
+/* 收一个导出报文（最多等 3 秒），返回长度 */
+static ssize_t nf_recv(int fd, uint8_t *buf, size_t cap)
+{
+    for (int i = 0; i < 15; i++) {
+        ssize_t n = recv(fd, buf, cap, 0);
+        if (n > 0)
+            return n;
+    }
+    return -1;
+}
+
+static void test_netflow(void)
+{
+    char body[256], p_sys[512];
+    uint8_t pkt[2048];
+    struct rsp r;
+    uint16_t port = 0;
+    ssize_t n;
+    int fd, got_data = 0;
+
+    rm_dir(JDIR3);
+    env_restart(JDIR3);
+    snprintf(p_sys, sizeof(p_sys), "%s/system.journal", JDIR3);
+    CHECK_EQ(fsize(p_sys), 0);
+    CHECK_EQ(req(&r, "GET", "/api/v1/system/netflow", ADM, NULL), 200);
+    CHECK_EQ(jbool(r.root, "enabled"), 0);
+    CHECK_EQ(jint(r.root, "version"), 9);
+    CHECK_EQ(jlen(r.root, "collectors"), 0);
+    CHECK_EQ(jint(r.root, "active_timeout"), 60);
+    CHECK_EQ(jint(r.root, "template_interval"), 60);
+    CHECK_EQ(jbool(r.root, "running"), 0);
+    CHECK_STR(jstr(r.root, "source"), "config");
+    rfree(&r);
+    /* 只有管理员 */
+    EXPECT(403, "GET", "/api/v1/system/netflow", T0, NULL);
+    EXPECT(403, "PUT", "/api/v1/system/netflow", T1, "{\"enabled\":false}");
+    EXPECT(405, "POST", "/api/v1/system/netflow", ADM, "{}");
+    EXPECT(404, "GET", "/api/v1/system/nope", ADM, NULL);
+    /* 校验与配置文件一致（错误信息带 netflow. 字段路径） */
+    CHECK_EQ(req(&r, "PUT", "/api/v1/system/netflow", ADM, "{\"enabled\":true}"), 400);
+    CHECK(jstr(r.root, "error") && strstr(jstr(r.root, "error"), "at least one collector"));
+    rfree(&r);
+    CHECK_EQ(req(&r, "PUT", "/api/v1/system/netflow", ADM, "{\"version\":7}"), 400);
+    CHECK(jstr(r.root, "error") && strstr(jstr(r.root, "error"), "netflow.version"));
+    rfree(&r);
+    CHECK_EQ(req(&r, "PUT", "/api/v1/system/netflow", ADM, "{\"bogus\":1}"), 400);
+    CHECK(jstr(r.root, "error") && strstr(jstr(r.root, "error"), "unknown field 'netflow.bogus'"));
+    rfree(&r);
+    EXPECT(400, "PUT", "/api/v1/system/netflow", ADM, "{\"collectors\":[\"1.2.3.4\"]}");
+    EXPECT(400, "PUT", "/api/v1/system/netflow", ADM, "{\"collectors\":[\"1.2.3.4:5\",\"1.2.3.4:5\"]}");
+    EXPECT(400, "PUT", "/api/v1/system/netflow", ADM, "{\"active_timeout\":0}");
+    EXPECT(400, "PUT", "/api/v1/system/netflow", ADM, "{\"template_interval\":3601}");
+    EXPECT(400, "PUT", "/api/v1/system/netflow", ADM, "[1]");
+    EXPECT(400, "PUT", "/api/v1/system/netflow", ADM, "{\"enabled\":");
+    EXPECT(400, "PUT", "/api/v1/system/netflow", ADM, "");
+    CHECK_EQ(fsize(p_sys), 0);                  /* 失败的请求不写日志 */
+    CHECK(A.nf == NULL);
+
+    /* 打开：导出线程启动，worker 开始产生记录，采集器收到 IPFIX 报文 */
+    fd = udp_listen_any(&port);
+    CHECK(fd >= 0);
+    snprintf(body, sizeof(body), "{\"enabled\":true,\"version\":\"ipfix\",\"collectors\":[\"127.0.0.1:%u\"],"
+             "\"active_timeout\":1,\"source_id\":42,\"template_interval\":5}", port);
+    CHECK_EQ(req(&r, "PUT", "/api/v1/system/netflow", ADM, body), 200);
+    CHECK_EQ(jbool(r.root, "ok"), 1);
+    CHECK_EQ(jbool(r.root, "netflow.enabled"), 1);
+    CHECK_EQ(jint(r.root, "netflow.version"), 10);
+    CHECK_EQ(jint(r.root, "netflow.source_id"), 42);
+    CHECK_EQ(jbool(r.root, "netflow.running"), 1);
+    CHECK_STR(jstr(r.root, "netflow.source"), "runtime");
+    rfree(&r);
+    CHECK(A.nf != NULL);
+    CHECK_EQ(A.sh.nf_active_timeout, 1);
+    send_udp(IP4(10, 70, 0, 1), IP4(10, 70, 0, 2), 1000, 2000, "nf");
+    NOW += 2;
+    send_udp(IP4(10, 70, 0, 1), IP4(10, 70, 0, 2), 1000, 2000, "nf");   /* 超过 active timeout：导出 */
+    for (int i = 0; i < 5 && fd >= 0 && !got_data; i++) {
+        n = nf_recv(fd, pkt, sizeof(pkt));
+        CHECK(n >= 16);
+        if (n < 16)
+            break;
+        CHECK_EQ(df_rd16(pkt), 10);                         /* IPFIX */
+        CHECK_EQ(df_rd32(pkt + 12), 42);                    /* observation domain = source_id */
+        got_data = n > 16 && df_rd16(pkt + 16) >= 256;      /* 数据集（set id >= 256），否则是模板 */
+        for (ssize_t off = 16; !got_data && off + 4 <= n; off += df_rd16(pkt + off + 2) ? df_rd16(pkt + off + 2) : n)
+            got_data = df_rd16(pkt + off) >= 256;
+    }
+    CHECK(got_data);
+    req(&r, "GET", "/api/v1/status", ADM, NULL);
+    CHECK_EQ(jbool(r.root, "netflow.enabled"), 1);
+    rfree(&r);
+    CHECK_EQ(scan_journal(p_sys, NULL, NULL), 1);
+
+    /* 只改一个字段：其余保持；关闭后导出线程停止，worker 不再产生记录 */
+    EXPECT(200, "PUT", "/api/v1/system/netflow", ADM, "{\"enabled\":false}");
+    CHECK(A.nf == NULL);
+    CHECK_EQ(A.sh.nf_active_timeout, 0);
+    CHECK_EQ(req(&r, "GET", "/api/v1/system/netflow", ADM, NULL), 200);
+    CHECK_EQ(jbool(r.root, "enabled"), 0);
+    CHECK_EQ(jlen(r.root, "collectors"), 1);
+    CHECK_EQ(jint(r.root, "version"), 10);
+    CHECK_STR(jstr(r.root, "source"), "runtime");
+    rfree(&r);
+    {
+        uint64_t before = df_worker_stats(A.w[0])->nf_records;
+        NOW += 2;
+        send_udp(IP4(10, 70, 0, 1), IP4(10, 70, 0, 2), 1000, 2000, "nf");
+        CHECK_EQ(df_worker_stats(A.w[0])->nf_records, before);
+    }
+    snprintf(body, sizeof(body), "{\"enabled\":true,\"version\":5,\"active_timeout\":30}");
+    EXPECT(200, "PUT", "/api/v1/system/netflow", ADM, body);
+    CHECK(A.nf != NULL);
+    CHECK_EQ(A.sh.nf_active_timeout, 30);
+    CHECK_EQ(scan_journal(p_sys, NULL, NULL), 3);
+
+    /* 重启：系统日志覆盖配置文件的 netflow 段（导出线程由 main.c 按最终设置启动） */
+    env_restart(JDIR3);
+    CHECK_EQ(req(&r, "GET", "/api/v1/system/netflow", ADM, NULL), 200);
+    CHECK_EQ(jbool(r.root, "enabled"), 1);
+    CHECK_EQ(jint(r.root, "version"), 5);
+    CHECK_EQ(jint(r.root, "active_timeout"), 30);
+    CHECK_EQ(jint(r.root, "source_id"), 42);
+    CHECK_EQ(jlen(r.root, "collectors"), 1);
+    CHECK_STR(jstr(r.root, "source"), "runtime");
+    rfree(&r);
+    CHECK_EQ(A.sh.nf_active_timeout, 30);
+    CHECK(A.cfg.nf_enabled == 1 && A.cfg.nf.version == 5);
+    /* 快照把系统日志压缩成一行 */
+    CHECK_EQ(req(&r, "POST", "/api/v1/snapshot", ADM, NULL), 200);
+    CHECK_EQ(jint(r.root, "system.lines"), 1);
+    rfree(&r);
+    CHECK_EQ(scan_journal(p_sys, NULL, NULL), 1);
+    /* 坏行跳过，后面的有效行照常生效 */
+    {
+        const char *junk = "garbage\n{\"op\":\"other\"}\n{\"op\":\"netflow\",\"body\":{\"version\":8}}\n"
+                           "{\"op\":\"netflow\",\"body\":{\"enabled\":false,\"template_interval\":7}}\n";
+        append_raw(p_sys, junk, strlen(junk));
+    }
+    env_restart(JDIR3);
+    CHECK_EQ(req(&r, "GET", "/api/v1/system/netflow", ADM, NULL), 200);
+    CHECK_EQ(jbool(r.root, "enabled"), 0);
+    CHECK_EQ(jint(r.root, "version"), 5);
+    CHECK_EQ(jint(r.root, "template_interval"), 7);
+    rfree(&r);
+    CHECK_EQ(A.sh.nf_active_timeout, 0);
+    if (fd >= 0)
+        close(fd);
+}
+
+/* ---------------- 用例：流查询 ---------------- */
+
+static unsigned POLLS;
+
+/* 控制线程等应答时同步驱动 worker 处理命令（确定性：第一次调用就处理完） */
+static void drive_workers(struct df_app *a)
+{
+    POLLS++;
+    for (unsigned i = 0; i < a->nworkers; i++)
+        df_worker_cmd_poll(a->w[i]);
+}
+
+static void send_http(uint32_t sip, uint32_t dip, uint16_t sp, uint16_t dp, const char *host)
+{
+    char req[256];
+
+    snprintf(req, sizeof(req), "GET /index.html HTTP/1.1\r\nHost: %s\r\nUser-Agent: t\r\n\r\n", host);
+    send_tcp(sip, dip, sp, dp, req);
+}
+
+static const struct df_jval *flow_user(const struct df_jval *flow, unsigned u)
+{
+    char p[32];
+    snprintf(p, sizeof(p), "users.%u", u);
+    return jp(flow, p);
+}
+
+static void test_flows(void)
+{
+    const struct df_jval *f, *fu;
+    struct rsp r;
+    const char *q;
+
+    env_restart("");
+    A.worker_poll = drive_workers;
+    EXPECT(200, "POST", "/api/v1/users/0/rules?commit=1", T0,
+           "[{\"id\":10,\"type\":\"exact\",\"prio\":50,\"sip\":\"10.80.0.9\",\"dip\":\"10.80.0.2\",\"sport\":2000,\"dport\":80,"
+           "\"proto\":6,\"action\":{\"port\":\"out1\"}},"
+           "{\"id\":11,\"type\":\"mask\",\"prio\":60,\"dport\":80,\"action\":{\"port\":\"out2\"}},"
+           "{\"id\":12,\"type\":\"keyword\",\"prio\":5,\"pattern\":\"str:SECRET\","
+           "\"action\":{\"port\":\"out1\",\"bind_dynamic\":true,\"dynamic_timeout\":40}},"
+           "{\"id\":13,\"type\":\"host\",\"prio\":70,\"pattern\":\"*.flow.example.com\",\"action\":{\"port\":\"out2\"}}]");
+    EXPECT(200, "POST", "/api/v1/users/1/rules?commit=1", T1,
+           "{\"id\":20,\"type\":\"mask\",\"prio\":1,\"dip\":\"10.80.0.0/24\",\"action\":{\"port\":\"out1\"}}");
+    /* 发起方 10.80.0.9 大于应答方：规范化 key 交换了方向 */
+    send_http(IP4(10, 80, 0, 9), IP4(10, 80, 0, 2), 2000, 80, "www.flow.example.com");
+    send_tcp(IP4(10, 80, 0, 2), IP4(10, 80, 0, 9), 80, 2000, "HTTP/1.1 200 OK\r\n\r\n");
+    send_tcp(IP4(10, 80, 0, 9), IP4(10, 80, 0, 2), 2000, 80, "xxSECRETxx");
+    send_tcp(IP4(10, 80, 0, 1), IP4(10, 80, 0, 3), 3000, 443, "small");
+
+    /* 反方向的五元组也能查到；输出发起方在前 */
+    POLLS = 0;
+    q = "/api/v1/flows?sip=10.80.0.2&dip=10.80.0.9&sport=80&dport=2000&proto=tcp";
+    CHECK_EQ(req(&r, "GET", q, ADM, NULL), 200);
+    CHECK(POLLS >= 1);
+    CHECK_EQ(jlen(r.root, "flows"), 1);
+    CHECK_EQ(jint(r.root, "workers"), 1);
+    f = jp(r.root, "flows.0");
+    CHECK_EQ(jint(f, "worker"), 0);
+    CHECK_EQ(jint(f, "family"), 4);
+    CHECK_EQ(jint(f, "proto"), 6);
+    CHECK_STR(jstr(f, "sip"), "10.80.0.9");
+    CHECK_EQ(jint(f, "sport"), 2000);
+    CHECK_STR(jstr(f, "dip"), "10.80.0.2");
+    CHECK_EQ(jint(f, "dport"), 80);
+    CHECK_EQ(jint(f, "pkts.0"), 2);
+    CHECK_EQ(jint(f, "pkts.1"), 1);
+    CHECK(jint(f, "bytes.0") > 100 && jint(f, "bytes.1") > 50);
+    CHECK_EQ(jint(f, "tcp_flags.0"), 0x18);
+    CHECK_EQ(jlen(f, "tcp_state"), 0);
+    CHECK(jint(f, "first_seen_ms") > 1600000000000LL);
+    CHECK(jint(f, "last_seen_ms") >= jint(f, "first_seen_ms"));
+    CHECK(jint(f, "expires_in_s") > 0);
+    CHECK_STR(jstr(f, "info_state"), "done");
+    fu = flow_user(f, 0);
+    CHECK_EQ(jint(fu, "index"), 0);
+    CHECK_EQ(jint(fu, "exact.0"), 10);                 /* 发起方向命中精确规则 */
+    CHECK(jp(fu, "exact.1") && jp(fu, "exact.1")->type == DF_JNULL);   /* 反方向没有精确规则 */
+    CHECK_EQ(jint(fu, "acl.0"), 11);
+    CHECK_EQ(jint(fu, "acl.1"), -1);                   /* 反方向 dport 是 2000，不命中 */
+    CHECK(jp(fu, "acl.1") && jp(fu, "acl.1")->type == DF_JNULL);
+    CHECK_EQ(jint(fu, "dynamic.rule"), 12);
+    CHECK_EQ(jint(fu, "dynamic.remaining_s"), 40);
+    CHECK_EQ(jint(fu, "info"), 13);
+    fu = flow_user(f, 1);
+    CHECK_EQ(jint(fu, "acl.0"), 20);
+    CHECK(jp(fu, "dynamic") && jp(fu, "dynamic")->type == DF_JNULL);
+    rfree(&r);
+    /* 规则变化后缓存显示为过期 */
+    EXPECT(200, "PUT", "/api/v1/users/0/rules/10", T0,
+           "{\"type\":\"exact\",\"prio\":50,\"sip\":\"10.80.0.9\",\"dip\":\"10.80.0.2\",\"sport\":2000,\"dport\":81,"
+           "\"proto\":6,\"action\":{\"port\":\"out1\"}}");
+    req(&r, "GET", q, ADM, NULL);
+    CHECK_STR(jstr(r.root, "flows.0.users.0.exact.0"), "stale");
+    CHECK_EQ(jint(r.root, "flows.0.users.0.acl.0"), 11);
+    rfree(&r);
+    /* 查不到：空列表 */
+    CHECK_EQ(req(&r, "GET", "/api/v1/flows?sip=10.80.0.2&dip=10.80.0.9&sport=80&dport=2001&proto=tcp", ADM, NULL), 200);
+    CHECK_EQ(jlen(r.root, "flows"), 0);
+    rfree(&r);
+    EXPECT(200, "GET", "/api/v1/flows?sip=10.80.0.2&dip=10.80.0.9&sport=80&dport=2000&proto=udp", ADM, NULL);
+    EXPECT(200, "GET", "/api/v1/flows?sip=2001:db8::1&dip=2001:db8::2&sport=1&dport=2&proto=17", ADM, NULL);
+    /* top：按字节数 */
+    CHECK_EQ(req(&r, "GET", "/api/v1/flows?top=5", ADM, NULL), 200);
+    CHECK_EQ(jlen(r.root, "flows"), 2);
+    CHECK_EQ(jint(r.root, "scanned"), 2);
+    CHECK_STR(jstr(r.root, "flows.0.sip"), "10.80.0.9");
+    CHECK_STR(jstr(r.root, "flows.1.sip"), "10.80.0.1");
+    CHECK_EQ(jint(r.root, "flows.1.dport"), 443);
+    rfree(&r);
+    CHECK_EQ(req(&r, "GET", "/api/v1/flows?top=1", ADM, NULL), 200);
+    CHECK_EQ(jlen(r.root, "flows"), 1);
+    CHECK_STR(jstr(r.root, "flows.0.sip"), "10.80.0.9");
+    rfree(&r);
+    /* 参数错误与鉴权 */
+    EXPECT(400, "GET", "/api/v1/flows", ADM, NULL);
+    EXPECT(400, "GET", "/api/v1/flows?sip=10.80.0.2&dip=10.80.0.9&sport=80&dport=2000", ADM, NULL);
+    EXPECT(400, "GET", "/api/v1/flows?sip=10.80.0.300&dip=10.80.0.9&sport=80&dport=2000&proto=tcp", ADM, NULL);
+    EXPECT(400, "GET", "/api/v1/flows?sip=10.80.0.2&dip=2001:db8::1&sport=80&dport=2000&proto=tcp", ADM, NULL);
+    EXPECT(400, "GET", "/api/v1/flows?sip=10.80.0.2&dip=10.80.0.9&sport=65536&dport=2000&proto=tcp", ADM, NULL);
+    EXPECT(400, "GET", "/api/v1/flows?sip=10.80.0.2&dip=10.80.0.9&sport=80&dport=-1&proto=tcp", ADM, NULL);
+    EXPECT(400, "GET", "/api/v1/flows?sip=10.80.0.2&dip=10.80.0.9&sport=80&dport=2000&proto=icmp", ADM, NULL);
+    EXPECT(400, "GET", "/api/v1/flows?sip=10.80.0.2&dip=10.80.0.9&sport=80&dport=2000&proto=1", ADM, NULL);
+    EXPECT(400, "GET", "/api/v1/flows?top=0", ADM, NULL);
+    EXPECT(400, "GET", "/api/v1/flows?top=101", ADM, NULL);
+    EXPECT(400, "GET", "/api/v1/flows?top=x", ADM, NULL);
+    EXPECT(400, "GET", "/api/v1/flows?top=3&sip=1.1.1.1", ADM, NULL);
+    EXPECT(403, "GET", "/api/v1/flows?top=3", T0, NULL);
+    EXPECT(405, "POST", "/api/v1/flows", ADM, "{}");
+
+    /* 超时：worker 不处理命令时 1 秒后返回 504；迟到的命令不再写应答区 */
+    {
+        struct df_flowq *fq = df_worker_flowq(A.w[0]);
+        uint32_t done0 = fq->done, seq;
+        uint64_t t0 = now_ms();
+
+        A.worker_poll = NULL;
+        CHECK_EQ(req(&r, "GET", "/api/v1/flows?top=3", ADM, NULL), 504);
+        CHECK(jstr(r.root, "error") && strstr(jstr(r.root, "error"), "did not answer"));
+        rfree(&r);
+        CHECK(now_ms() - t0 >= 1000);
+        seq = A.flowq_seq;
+        CHECK_EQ(fq->req, 0);
+        CHECK_EQ(fq->done, done0);
+        df_worker_cmd_poll(A.w[0]);                 /* 迟到的命令：控制线程已放弃，不写 */
+        CHECK_EQ(fq->done, done0);
+        CHECK(fq->done != seq);
+        A.worker_poll = drive_workers;
+        CHECK_EQ(req(&r, "GET", "/api/v1/flows?top=3", ADM, NULL), 200);
+        CHECK_EQ(jlen(r.root, "flows"), 2);
+        rfree(&r);
+        CHECK_EQ(fq->done, A.flowq_seq);
+    }
+    /* 应答到达前又来了新请求（模拟超时后立即重试）：旧序号的命令不写，新请求拿到自己的结果 */
+    {
+        struct df_flowq *fq = df_worker_flowq(A.w[0]);
+        struct df_cmd c;
+
+        memset(&c, 0, sizeof(c));
+        c.op = DF_CMD_FLOW_TOP;
+        c.arg = 1;
+        c.seq = 7777;                               /* 控制线程没在等这个序号 */
+        CHECK_EQ(df_worker_cmd(A.w[0], &c), 0);
+        CHECK_EQ(req(&r, "GET", "/api/v1/flows?top=2", ADM, NULL), 200);
+        CHECK_EQ(jlen(r.root, "flows"), 2);
+        rfree(&r);
+        CHECK(fq->done != 7777);
+    }
+    A.worker_poll = NULL;
+}
+
+/* ---------------- 用例：报文命中测试 ---------------- */
+
+/* 第 i 个报文里用户 u 的候选规则中有没有 id（source 非空时还要求来源一致） */
+static int has_cand(const struct df_jval *pkt, unsigned u, long long id, const char *source)
+{
+    const struct df_jval *c;
+    char p[48];
+
+    snprintf(p, sizeof(p), "users.%u.candidates", u);
+    c = jp(pkt, p);
+    for (uint32_t i = 0; c && c->type == DF_JARR && i < c->n; i++)
+        if (jint(&c->u.kids[i], "id") == id &&
+            (source == NULL || (jstr(&c->u.kids[i], "source") && strcmp(jstr(&c->u.kids[i], "source"), source) == 0)))
+            return 1;
+    return 0;
+}
+
+static void test_trace(void)
+{
+    const struct df_jval *p;
+    struct rsp r;
+    uint64_t rx0;
+    unsigned flows0;
+    char big[9100];
+
+    env_restart("");
+    EXPECT(200, "POST", "/api/v1/users/0/rules?commit=1", T0,
+           "[{\"id\":1,\"type\":\"exact\",\"prio\":50,\"sip\":\"10.90.0.1\",\"dip\":\"10.90.0.2\",\"sport\":1000,\"dport\":80,"
+           "\"proto\":\"tcp\",\"action\":{\"port\":\"out1\"}},"
+           "{\"id\":2,\"type\":\"mask\",\"prio\":60,\"dport\":80,\"action\":{\"port\":\"out2\"}},"
+           "{\"id\":3,\"type\":\"keyword\",\"prio\":5,\"pattern\":\"str:SECRET\","
+           "\"action\":{\"port\":\"out1\",\"bind_dynamic\":true,\"dynamic_timeout\":50}},"
+           "{\"id\":4,\"type\":\"host\",\"prio\":70,\"pattern\":\"*.trace.example.com\",\"action\":{\"port\":\"out1\"}},"
+           "{\"id\":5,\"type\":\"sni\",\"prio\":71,\"pattern\":\"secure.trace.example.net\",\"action\":{\"group\":\"g\"}},"
+           "{\"id\":6,\"type\":\"mask\",\"prio\":40,\"dport\":81,\"tcp_flags\":\"0x02/0x02\",\"action\":{\"verdict\":\"drop\"}}]");
+    EXPECT(200, "POST", "/api/v1/users/1/rules?commit=1", T1,
+           "{\"id\":20,\"type\":\"mask\",\"prio\":1,\"dip\":\"10.90.0.0/16\",\"action\":{\"port\":\"out2\",\"truncate\":64}}");
+    /* 未提交的规则不参与 */
+    EXPECT(200, "POST", "/api/v1/users/0/rules", T0, "{\"id\":7,\"type\":\"mask\",\"prio\":1,\"dport\":80,\"action\":{\"port\":\"out1\"}}");
+    rx0 = df_worker_stats(A.w[0])->rx_pkts;
+    flows0 = df_flow_count(df_worker_flows(A.w[0]));
+
+    /* 单个报文：两个用户各自的候选、胜出、动作、输出 */
+    CHECK_EQ(req(&r, "POST", "/api/v1/trace", ADM,
+                 "{\"sip\":\"10.90.0.1\",\"dip\":\"10.90.0.2\",\"sport\":1000,\"dport\":80,\"payload\":\"str:hello\"}"), 200);
+    CHECK_EQ(jlen(r.root, "packets"), 1);
+    p = jp(r.root, "packets.0");
+    CHECK_EQ(jint(p, "len"), 14 + 20 + 20 + 5);
+    CHECK_STR(jstr(p, "in_port"), "in0");
+    CHECK_EQ(jlen(p, "parse.layers"), 3);
+    CHECK_STR(jstr(p, "parse.layers.0.type"), "eth");
+    CHECK_STR(jstr(p, "parse.layers.1.type"), "ipv4");
+    CHECK_STR(jstr(p, "parse.layers.2.type"), "tcp");
+    CHECK_EQ(jint(p, "parse.layers.2.off"), 34);
+    CHECK_STR(jstr(p, "parse.anomaly"), "none");
+    CHECK_STR(jstr(p, "parse.match.sip"), "10.90.0.1");
+    CHECK_EQ(jint(p, "parse.match.dport"), 80);
+    CHECK_EQ(jint(p, "parse.payload_len"), 5);
+    CHECK_EQ(jint(p, "parse.tcp_flags"), 0x18);
+    CHECK_STR(jstr(p, "flow.state"), "new");
+    CHECK_STR(jstr(p, "flow.dir"), "orig");
+    CHECK_EQ(jint(p, "flow.after.pkts.0"), 1);
+    CHECK_EQ(jlen(p, "users"), 2);
+    CHECK(has_cand(p, 0, 1, "exact") && has_cand(p, 0, 2, "acl") && !has_cand(p, 0, 7, NULL));
+    CHECK_EQ(jint(p, "users.0.winner.id"), 1);
+    CHECK_STR(jstr(p, "users.0.winner.type"), "exact");
+    CHECK_STR(jstr(p, "users.0.result"), "forward");
+    CHECK_STR(jstr(p, "users.0.verdict"), "forward");
+    CHECK_STR(jstr(p, "users.0.action.port"), "out1");
+    CHECK_STR(jstr(p, "users.0.output.port"), "out1");
+    CHECK_EQ(jint(p, "users.0.output.len"), 59);
+    CHECK(jstr(p, "users.0.output.head") && strlen(jstr(p, "users.0.output.head")) == 118);
+    CHECK_EQ(jbool(p, "users.0.default_action"), 0);
+    CHECK_EQ(jint(p, "users.1.winner.id"), 20);
+    CHECK_STR(jstr(p, "users.1.output.port"), "out2");
+    CHECK_EQ(jint(p, "users.1.output.len"), 59);            /* 59 字节小于截断长度 64 */
+    rfree(&r);
+
+    /* 多报文共享流状态：关键字命中后绑定动态规则，下一个报文从动态规则命中；结果按流缓存 */
+    CHECK_EQ(req(&r, "POST", "/api/v1/trace", ADM,
+                 "{\"packets\":[{\"sip\":\"10.90.0.1\",\"dip\":\"10.90.0.2\",\"sport\":1000,\"dport\":80,\"payload\":\"str:xxSECRETxx\"},"
+                 "{\"sip\":\"10.90.0.2\",\"dip\":\"10.90.0.1\",\"sport\":80,\"dport\":1000,\"payload\":\"hex:48545450\"},"
+                 "{\"sip\":\"10.90.0.1\",\"dip\":\"10.90.0.2\",\"sport\":1000,\"dport\":80,\"payload\":\"str:more\"}]}"), 200);
+    CHECK_EQ(jlen(r.root, "packets"), 3);
+    p = jp(r.root, "packets.0");
+    CHECK(has_cand(p, 0, 3, "keyword"));
+    CHECK_EQ(jint(p, "users.0.winner.id"), 3);
+    CHECK_EQ(jint(p, "users.0.dynamic_bound.id"), 3);
+    CHECK_EQ(jint(p, "flow.after.users.0.dynamic.rule"), 3);
+    CHECK_EQ(jint(p, "flow.after.users.0.dynamic.remaining_s"), 50);
+    p = jp(r.root, "packets.1");
+    CHECK_STR(jstr(p, "flow.state"), "existing");
+    CHECK_STR(jstr(p, "flow.dir"), "reply");
+    CHECK(has_cand(p, 0, 3, "dynamic"));
+    CHECK_EQ(jint(p, "users.0.winner.id"), 3);
+    p = jp(r.root, "packets.2");
+    CHECK(has_cand(p, 0, 1, "exact"));
+    {
+        const struct df_jval *c = jp(p, "users.0.candidates");
+        int cached = 0;
+        for (uint32_t i = 0; c && i < c->n; i++)
+            if (jint(&c->u.kids[i], "id") == 1)
+                cached = jbool(&c->u.kids[i], "cached");
+        CHECK_EQ(cached, 1);                                  /* 同一方向第二个报文：精确规则结果来自流缓存 */
+    }
+    CHECK_EQ(jint(p, "flow.after.pkts.0"), 2);
+    CHECK_EQ(jint(p, "flow.after.pkts.1"), 1);
+    rfree(&r);
+    /* 每个请求开始前清空流表 */
+    CHECK_EQ(req(&r, "POST", "/api/v1/trace", ADM,
+                 "{\"sip\":\"10.90.0.1\",\"dip\":\"10.90.0.2\",\"sport\":1000,\"dport\":80,\"payload\":\"str:again\"}"), 200);
+    CHECK_STR(jstr(r.root, "packets.0.flow.state"), "new");
+    CHECK(!has_cand(jp(r.root, "packets.0"), 0, 3, NULL));
+    rfree(&r);
+
+    /* TLS ClientHello 分两段：第一段识别不出 SNI，第二段重组后命中 */
+    CHECK_EQ(req(&r, "POST", "/api/v1/trace", ADM,
+                 "{\"sip\":\"10.90.1.1\",\"dip\":\"10.90.1.2\",\"tls_sni\":\"secure.trace.example.net\",\"tls_split\":true}"), 200);
+    CHECK_EQ(jlen(r.root, "packets"), 2);
+    CHECK_EQ(jint(r.root, "packets.0.segment"), 0);
+    CHECK_EQ(jint(r.root, "packets.1.segment"), 1);
+    CHECK_EQ(jint(r.root, "packets.1.packet"), 0);
+    CHECK_EQ(jint(r.root, "packets.0.parse.match.dport"), 443);
+    CHECK_STR(jstr(r.root, "packets.0.flow.after.info_state"), "pending");
+    CHECK(!has_cand(jp(r.root, "packets.0"), 0, 5, NULL));
+    CHECK_STR(jstr(r.root, "packets.0.users.0.result"), "no_match");
+    CHECK(has_cand(jp(r.root, "packets.1"), 0, 5, "info"));
+    CHECK_EQ(jint(r.root, "packets.1.users.0.winner.id"), 5);
+    CHECK_STR(jstr(r.root, "packets.1.users.0.action.group"), "g");
+    CHECK_STR(jstr(r.root, "packets.1.users.0.result"), "forward");
+    CHECK_STR(jstr(r.root, "packets.1.flow.after.info_state"), "done");
+    CHECK_EQ(jint(r.root, "packets.1.flow.after.users.0.info"), 5);
+    rfree(&r);
+    /* HTTP Host：HOST 规则和端口规则都是候选，优先级高的胜出 */
+    CHECK_EQ(req(&r, "POST", "/api/v1/trace", ADM,
+                 "{\"sip\":\"10.90.2.1\",\"dip\":\"10.90.2.2\",\"http\":{\"host\":\"www.trace.example.com\",\"path\":\"/a?b=1\"}}"), 200);
+    p = jp(r.root, "packets.0");
+    CHECK(has_cand(p, 0, 4, "info") && has_cand(p, 0, 2, "acl"));
+    CHECK_EQ(jint(p, "users.0.winner.id"), 2);
+    CHECK(jint(p, "parse.payload_len") > 40);
+    rfree(&r);
+    /* 每包 ACL（TCP 标志条件）与丢弃动作 */
+    CHECK_EQ(req(&r, "POST", "/api/v1/trace", ADM,
+                 "{\"sip\":\"10.90.3.1\",\"dip\":\"10.90.3.2\",\"dport\":81,\"tcp_flags\":\"S\"}"), 200);
+    p = jp(r.root, "packets.0");
+    CHECK(has_cand(p, 0, 6, "acl_wide"));
+    CHECK_STR(jstr(p, "users.0.result"), "drop_rule");
+    CHECK_STR(jstr(p, "users.0.verdict"), "drop");
+    CHECK(jp(p, "users.0.output") == NULL);
+    CHECK_EQ(jint(p, "parse.tcp_flags"), 2);
+    rfree(&r);
+    /* VXLAN：按内层匹配 */
+    CHECK_EQ(req(&r, "POST", "/api/v1/trace", ADM,
+                 "{\"sip\":\"10.90.0.1\",\"dip\":\"10.90.0.2\",\"sport\":1000,\"dport\":80,\"vlan\":[7],"
+                 "\"vxlan\":{\"vni\":99,\"sip\":\"192.0.2.10\",\"dip\":\"192.0.2.20\",\"vlan\":[100,200]}}"), 200);
+    p = jp(r.root, "packets.0");
+    CHECK_EQ(jint(p, "parse.tunnel_depth"), 1);
+    CHECK_STR(jstr(p, "parse.match_layer"), "inner");
+    CHECK_STR(jstr(p, "parse.match.sip"), "10.90.0.1");
+    CHECK_EQ(jint(p, "parse.vlans.0"), 100);
+    CHECK_EQ(jlen(p, "parse.vlans"), 3);
+    CHECK_STR(jstr(p, "parse.layers.4.type"), "udp");
+    CHECK_STR(jstr(p, "parse.layers.5.type"), "vxlan");
+    CHECK_EQ(jint(p, "users.0.winner.id"), 1);
+    rfree(&r);
+    /* 十六进制整帧（ARP）：不是 IP，没有流，两个用户都没命中 */
+    {
+        struct pb b;
+        char *hx, body[512];
+        pb_init(&b);
+        pb_eth(&b, 0x0806);
+        pb_zeros(&b, 28);
+        pb_finish(&b);
+        hx = malloc(2 * b.n + 1);
+        for (uint32_t i = 0; i < b.n; i++)
+            sprintf(hx + 2 * i, "%02x", b.b[i]);
+        snprintf(body, sizeof(body), "{\"hex\":\"%s\",\"in_port\":\"in0\"}", hx);
+        free(hx);
+        CHECK_EQ(req(&r, "POST", "/api/v1/trace", ADM, body), 200);
+        p = jp(r.root, "packets.0");
+        CHECK_EQ(jint(p, "len"), 42);
+        CHECK_STR(jstr(p, "flow.state"), "none");
+        CHECK(jp(p, "parse.match") && jp(p, "parse.match")->type == DF_JNULL);
+        CHECK_STR(jstr(p, "users.0.result"), "no_match");
+        CHECK(jp(p, "users.0.winner") && jp(p, "users.0.winner")->type == DF_JNULL);
+        rfree(&r);
+    }
+    /* 默认动作、禁用的用户 */
+    EXPECT(200, "PUT", "/api/v1/users/0/config", T0, "{\"default_action\":{\"port\":\"out2\"}}");
+    EXPECT(200, "PUT", "/api/v1/users/1/config", T1, "{\"enabled\":false}");
+    CHECK_EQ(req(&r, "POST", "/api/v1/trace", ADM, "{\"sip\":\"10.91.0.1\",\"dip\":\"10.91.0.2\",\"proto\":\"udp\",\"dport\":53}"), 200);
+    p = jp(r.root, "packets.0");
+    CHECK_STR(jstr(p, "parse.layers.2.type"), "udp");
+    CHECK_STR(jstr(p, "users.0.result"), "forward");
+    CHECK_EQ(jbool(p, "users.0.default_action"), 1);
+    CHECK_STR(jstr(p, "users.0.output.port"), "out2");
+    CHECK_STR(jstr(p, "users.1.result"), "disabled");
+    rfree(&r);
+    EXPECT(200, "PUT", "/api/v1/users/1/config", T1, "{\"enabled\":true}");
+
+    /* 用户视角：只看到自己 */
+    CHECK_EQ(req(&r, "POST", "/api/v1/users/alice/trace", T0,
+                 "{\"sip\":\"10.90.0.1\",\"dip\":\"10.90.0.2\",\"sport\":1000,\"dport\":80}"), 200);
+    CHECK_EQ(jint(r.root, "user"), 0);
+    CHECK_EQ(jlen(r.root, "packets.0.users"), 1);
+    CHECK_EQ(jint(r.root, "packets.0.users.0.index"), 0);
+    CHECK_EQ(jlen(r.root, "packets.0.flow.after.users"), 1);
+    rfree(&r);
+    CHECK_EQ(req(&r, "POST", "/api/v1/users/1/trace", T1,
+                 "{\"sip\":\"10.90.0.1\",\"dip\":\"10.90.0.2\",\"sport\":1000,\"dport\":80}"), 200);
+    CHECK_EQ(jlen(r.root, "packets.0.users"), 1);
+    CHECK_EQ(jint(r.root, "packets.0.users.0.index"), 1);
+    CHECK(!has_cand(jp(r.root, "packets.0"), 0, 1, NULL));      /* 看不到用户 0 的规则 */
+    CHECK_EQ(jint(r.root, "packets.0.users.0.winner.id"), 20);
+    rfree(&r);
+    EXPECT(403, "POST", "/api/v1/users/1/trace", T0, "{\"sip\":\"10.90.0.1\"}");
+    EXPECT(403, "POST", "/api/v1/trace", T0, "{\"sip\":\"10.90.0.1\"}");
+    EXPECT(405, "GET", "/api/v1/trace", ADM, NULL);
+
+    /* 参数错误 */
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "[]");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"packets\":[]}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"packets\":[{}],\"x\":1}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"bogus\":1}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"hex\":\"0g\"}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"hex\":\"\"}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"hex\":\"00\",\"sip\":\"1.2.3.4\"}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"sip\":\"10.0.0.1\",\"dip\":\"2001:db8::1\"}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"vlan\":[4096]}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"vlan\":[1,2,3,4]}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"payload\":\"abc\"}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"payload\":\"str:a\",\"http\":{\"host\":\"a\"}}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"http\":{\"path\":\"/\"}}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"http\":{\"host\":\"a b\"}}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"tls_split\":5}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"tls_sni\":\"a.com\",\"proto\":\"udp\"}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"in_port\":\"nope\"}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"tcp_flags\":\"SXA\"}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"sport\":70000}");
+    EXPECT(400, "POST", "/api/v1/trace", ADM, "{\"vxlan\":{\"vni\":16777216}}");
+    {
+        /* 报文个数上限 16（TLS 分段算两个）；长度上限 9600 */
+        struct df_jw w;
+        char *hx = malloc(2 * 9601 + 1);
+        df_jw_init(&w);
+        df_jw_raw(&w, "{\"packets\":[", 12);
+        for (int i = 0; i < 17; i++)
+            df_jw_raw(&w, i ? ",{}" : "{}", i ? 3 : 2);
+        df_jw_raw(&w, "]}", 2);
+        EXPECT(400, "POST", "/api/v1/trace", ADM, w.buf);
+        df_jw_free(&w);
+        df_jw_init(&w);
+        df_jw_raw(&w, "{\"packets\":[", 12);
+        for (int i = 0; i < 8; i++)
+            df_jw_raw(&w, i ? ",{\"tls_sni\":\"a.com\",\"tls_split\":true}" : "{\"tls_sni\":\"a.com\",\"tls_split\":true}",
+                      i ? 37 : 36);
+        df_jw_raw(&w, ",{}]}", 5);
+        EXPECT(400, "POST", "/api/v1/trace", ADM, w.buf);
+        df_jw_free(&w);
+        memset(hx, 'a', 2 * 9601);
+        hx[2 * 9601] = '\0';
+        df_jw_init(&w);
+        df_jw_obj(&w);
+        df_jw_kstr(&w, "hex", hx);
+        df_jw_obj_end(&w);
+        EXPECT(400, "POST", "/api/v1/trace", ADM, w.buf);
+        hx[2 * 9600] = '\0';
+        df_jw_free(&w);
+        df_jw_init(&w);
+        df_jw_obj(&w);
+        df_jw_kstr(&w, "hex", hx);
+        df_jw_obj_end(&w);
+        CHECK_EQ(req(&r, "POST", "/api/v1/trace", ADM, w.buf), 200);     /* 9600 字节可以 */
+        CHECK_EQ(jint(r.root, "packets.0.len"), 9600);
+        rfree(&r);
+        df_jw_free(&w);
+        free(hx);
+        snprintf(big, sizeof(big), "{\"payload\":\"str:%09000d\"}", 0);     /* 载荷 9000 字节可以 */
+        EXPECT(200, "POST", "/api/v1/trace", ADM, big);
+        snprintf(big, sizeof(big), "{\"payload\":\"str:%09001d\"}", 0);
+        EXPECT(400, "POST", "/api/v1/trace", ADM, big);
+    }
+    /* 探测 worker 不影响真实 worker 和共享统计 */
+    CHECK_EQ(df_worker_stats(A.w[0])->rx_pkts, rx0);
+    CHECK_EQ(df_flow_count(df_worker_flows(A.w[0])), flows0);
+    df_worker_stats_flush(A.w[0]);
+    CHECK_EQ(req(&r, "GET", "/api/v1/users/0/stats?ids=1,2,3", T0, NULL), 200);
+    for (unsigned i = 0; i < jlen(r.root, "stats"); i++) {
+        char k[32];
+        snprintf(k, sizeof(k), "stats.%u.pkts", i);
+        CHECK_EQ(jint(r.root, k), 0);
+    }
+    rfree(&r);
+    EXPECT(200, "POST", "/api/v1/users/0/rollback", T0, NULL);
+}
+
+/* 新端点的鉴权矩阵：没有/错误 token 401；管理员都能访问；用户 token 只能访问自己的用户端点 */
+static void test_auth_matrix(void)
+{
+    static const struct {
+        const char *m, *url, *body;
+        int admin_only;
+        int ok;                       /* 有权限时期望的状态码 */
+    } eps[] = {
+        {"PUT", "/api/v1/users/0/rules/1", "{\"type\":\"mask\",\"dport\":1,\"action\":{\"port\":\"out1\"}}", 0, 404},
+        {"PUT", "/api/v1/users/0/rules", "[{\"id\":1,\"type\":\"mask\",\"dport\":1,\"action\":{\"port\":\"out1\"}}]", 0, 404},
+        {"GET", "/api/v1/users/0/export", NULL, 0, 200},
+        {"POST", "/api/v1/users/0/trace", "{\"sip\":\"10.1.1.1\",\"dip\":\"10.1.1.2\"}", 0, 200},
+        {"POST", "/api/v1/trace", "{\"sip\":\"10.1.1.1\",\"dip\":\"10.1.1.2\"}", 1, 200},
+        {"GET", "/api/v1/flows?top=1", NULL, 1, 200},
+        {"GET", "/api/v1/system/netflow", NULL, 1, 200},
+        {"PUT", "/api/v1/system/netflow", "{\"template_interval\":61}", 1, 200},
+    };
+
+    env_restart("");
+    A.worker_poll = drive_workers;
+    for (size_t i = 0; i < DF_ARRAY_SIZE(eps); i++) {
+        struct df_http_req rq;
+        struct df_http_resp rs;
+
+        /* 导出是流式响应：直接调 df_api_handle 再结束流 */
+        if (eps[i].body == NULL && strstr(eps[i].url, "/export")) {
+            static const char *const toks[] = {NULL, "bad-token", ADM, T0, T1};
+            static const int want[] = {401, 401, 200, 200, 403};
+            for (unsigned k = 0; k < 5; k++) {
+                memset(&rq, 0, sizeof(rq));
+                strcpy(rq.method, "GET");
+                snprintf(rq.path, sizeof(rq.path), "%s", eps[i].url);
+                if (toks[k])
+                    snprintf(rq.auth, sizeof(rq.auth), "Bearer %s", toks[k]);
+                df_jw_init(&rs.body);
+                df_api_handle(&A, &rq, &rs);
+                CHECK_EQ(rs.status, want[k]);
+                if (rs.stream)
+                    rs.stream_done(rs.stream_ctx, 0);
+                df_jw_free(&rs.body);
+            }
+            continue;
+        }
+        EXPECT(401, eps[i].m, eps[i].url, NULL, eps[i].body);
+        EXPECT(401, eps[i].m, eps[i].url, "bad-token", eps[i].body);
+        EXPECT(eps[i].ok, eps[i].m, eps[i].url, ADM, eps[i].body);
+        EXPECT(eps[i].admin_only ? 403 : eps[i].ok, eps[i].m, eps[i].url, T0, eps[i].body);
+        EXPECT(403, eps[i].m, eps[i].url, T1, eps[i].body);
+    }
+    A.worker_poll = NULL;
+}
+
 static void test_no_persist(void)
 {
     env_restart("");
@@ -1609,10 +2897,17 @@ int main(int argc, char **argv)
         {"stats", test_stats},
         {"dynamic", test_dynamic},
         {"status", test_status},
+        {"replace", test_replace},
         {"journal_unit", test_journal_unit},
         {"journal_format", test_journal_format},
         {"persist_full", test_persist_full},
         {"persist_basic", test_persist_basic},
+        {"persist_replace", test_persist_replace},
+        {"export", test_export},
+        {"netflow", test_netflow},
+        {"flows", test_flows},
+        {"trace", test_trace},
+        {"auth_matrix", test_auth_matrix},
         {"no_persist", test_no_persist},
         {"poll_socket", test_poll_socket},
     };
@@ -1627,6 +2922,7 @@ int main(int argc, char **argv)
         snprintf(base, sizeof(base), ".");
     snprintf(JDIR, sizeof(JDIR), "%s/jr-test-%d", base, (int)getpid());
     snprintf(JDIR2, sizeof(JDIR2), "%s/jr-test2-%d", base, (int)getpid());
+    snprintf(JDIR3, sizeof(JDIR3), "%s/jr-test3-%d", base, (int)getpid());
     df_log_level = getenv("DF_TEST_VERBOSE") ? DF_LOG_DEBUG : DF_LOG_ERR;
     if (test_eal_init(argv[0], NULL) < 0)
         return 1;
@@ -1635,6 +2931,7 @@ int main(int argc, char **argv)
         return 1;
     rm_dir(JDIR);
     rm_dir(JDIR2);
+    rm_dir(JDIR3);
     if (env_up(JDIR) < 0)
         return 1;
     rc = t_run(tc, DF_ARRAY_SIZE(tc));
@@ -1642,6 +2939,7 @@ int main(int argc, char **argv)
     if (getenv("DF_TEST_KEEP") == NULL) {     /* 调试时保留日志目录 */
         rm_dir(JDIR);
         rm_dir(JDIR2);
+        rm_dir(JDIR3);
     }
     return rc;
 }

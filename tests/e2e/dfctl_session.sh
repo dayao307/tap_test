@@ -167,6 +167,38 @@ DFCTL_TOKEN=session-user0-token expect_fail "user token: other user 403" 1 "403"
 DFCTL_TOKEN=session-user0-token expect_fail "user token: admin endpoint 403" 1 "403" workers
 DFCTL_TOKEN=wrong-token-xxxx   expect_fail "bad token 401" 1 "401" status
 
+echo "== update rules in place and batch priority (user0)"
+cat > "$WORK/upd2.json" <<'EOF'
+{"id": 2, "type": "mask", "prio": 5, "dip": "10.1.0.0/16", "dport": "1-2048", "proto": "tcp",
+ "action": {"group": "lb", "truncate": 128, "mark": "smac"}}
+EOF
+cat > "$WORK/upd_batch.json" <<'EOF'
+{"rules": [
+  {"id": 1, "type": "exact", "prio": 100, "sip": "10.0.0.1", "dip": "10.0.0.2", "sport": 1000, "dport": 80,
+   "proto": "tcp", "bidir": true, "action": {"port": "out1"}},
+  {"id": 4, "type": "host", "prio": 300, "pattern": "*.example.com", "action": {"port": "out1"}}
+]}
+EOF
+cat > "$WORK/upd_bad.json" <<'EOF'
+{"id": 3, "type": "mask", "dport": 1, "action": {"port": "out1"}}
+EOF
+cat > "$WORK/prio_items.json" <<'EOF'
+[{"id": 3, "prio": 52}, {"id": 5, "prio": 302}]
+EOF
+expect "update: match changed, staged"  'd["updated"] == 1 and d["immediate"] is False and d["pending"] == 1' update user0 "$WORK/upd2.json"
+expect "update: pending_update state"  'd["state"] == "pending_update" and d["dport"] == "1-2048"' get user0 2
+expect "update: commit"                 '' commit user0
+expect "update: live after commit"     'd["state"] == "live" and d["dport"] == "1-2048" and d["prio"] == 5' get user0 2
+expect "update batch with --commit"    'd["updated"] == 2 and d["immediate"] is True and d["committed"]' update user0 "$WORK/upd_batch.json" --commit
+expect "update batch applied"          'd["action"]["port"] == "out1"' get user0 1
+expect_fail "update: type change 400"  1 "type cannot be changed" update user0 "$WORK/upd_bad.json"
+expect_fail "update: missing rule 404" 1 "not found" update user0 - <<< '{"id": 99, "type": "mask", "dport": 1, "action": {"port": "out1"}}'
+expect "prio: several pairs"           'd["updated"] == 2' prio user0 3 51 4 301
+expect "prio: pairs applied"           'd["prio"] == 51' get user0 3
+expect "prio: --file"                  'd["updated"] == 2' prio user0 --file "$WORK/prio_items.json"
+expect "prio: file applied"            'd["prio"] == 302' get user0 5
+expect_fail "prio: odd arguments"      2 "usage" prio user0 3 51 4
+
 echo "== raw and snapshot"
 expect "raw GET"                     'd["flows"]["capacity"] > 0' raw GET /api/v1/status
 expect "snapshot"                    '' snapshot
@@ -178,6 +210,78 @@ expect "rules restored"              'd["total"] == 6' list user0
 expect "priority restored"           'd["prio"] == 5' get user0 2
 expect "encap restored"              'len(d["encaps"]) == 1' encap user1
 expect "user config restored"        'd["default_action"]["group"] == "lb"' user user1
+expect "update restored"             'd["dport"] == "1-2048" and d["state"] == "live"' get user0 2
+expect "batch prio restored"         'd["prio"] == 302' get user0 5
+
+# 期望 python 代码（变量 W 是工作目录）返回真
+check_py() {
+    local desc=$1 code=$2
+    if python3 - "$WORK" <<EOF 2>/dev/null
+import json, sys
+W = sys.argv[1]
+def rules_of(path):
+    return sorted(json.dumps(r, sort_keys=True) for r in json.load(open(path))["rules"])
+sys.exit(0 if ($code) else 1)
+EOF
+    then ok "$desc"; else bad "$desc"; fi
+}
+
+echo "== export / import"
+expect "export to file"              'd["rules"] == 6 and d["bytes"] > 500' export user0 -o "$WORK/u0.export"
+check_py "export is valid JSON"      'json.load(open(W + "/u0.export"))["format"] == "dfwd-export" and len(json.load(open(W + "/u0.export"))["rules"]) == 6'
+check_py "export line layout"        'open(W + "/u0.export").read().split("\n")[1] == "\"rules\":[" and open(W + "/u0.export").read().endswith("\n]}\n") and open(W + "/u0.export").read().split("\n")[0].endswith(",")'
+expect "export --type to stdout"     'd["type"] == "exact" and len(d["rules"]) == 1 and d["rules"][0]["id"] == 1' export user0 --type exact
+expect "import into user1"           'd["rules"] == 6 and d["exact"] == 1 and d["committed"] and d["config"]' import user1 "$WORK/u0.export" --batch 2
+expect "export user1"                'd["rules"] == 6' export user1 -o "$WORK/u1.export"
+check_py "imported rules identical"  'rules_of(W + "/u0.export") == rules_of(W + "/u1.export")'
+expect_fail "import conflict undone" 1 "import undone" import user1 "$WORK/u0.export"
+expect "user1 unchanged"             'd["rules"]["total"] == 6 and d["pending"] == 0' user user1
+expect "clear user1"                 '' del user1 1 2 3 4 5 7 --commit
+head -n -1 "$WORK/u0.export" > "$WORK/trunc.export"
+expect_fail "truncated export"       2 "truncated" import user1 "$WORK/trunc.export"
+expect "truncated import undone"     'd["rules"]["total"] == 0 and d["pending"] == 0' user user1
+expect "import add-format file"      'd["rules"] == 1 and d["committed"] is False' import user1 "$WORK/staged.json" --no-commit
+expect "no-commit leaves pending"    'd["pending"] == 1' user user1
+expect "rollback import"             '' rollback user1
+expect_fail "export bad type"        2 "type" export user0 --type bogus
+DFCTL_TOKEN=session-user1-token expect_fail "export other user 403" 1 "403" export user0
+
+echo "== netflow"
+expect "netflow get"                 'd["enabled"] is False and d["source"] == "config"' netflow
+expect "netflow set key=value"       'd["netflow"]["enabled"] and d["netflow"]["version"] == 10 and d["netflow"]["running"]' netflow set enabled=true version=ipfix collectors=127.0.0.1:2055 active_timeout=30
+echo '{"template_interval": 20}' > "$WORK/nf.json"
+expect "netflow set file"            'd["netflow"]["template_interval"] == 20 and d["netflow"]["active_timeout"] == 30' netflow set "$WORK/nf.json"
+expect_fail "netflow bad version"    1 "netflow.version" netflow set version=7
+expect_fail "netflow unknown key"    2 "unknown key" netflow set bogus=1
+DFCTL_TOKEN=session-user0-token expect_fail "netflow needs admin" 1 "403" netflow
+
+echo "== trace"
+cat > "$WORK/trace.json" <<'EOF'
+{"packets": [
+  {"sip": "10.9.0.1", "dip": "10.9.0.2", "sport": 4000, "dport": 5000, "payload": "str:xxSECRETxx"},
+  {"sip": "10.9.0.2", "dip": "10.9.0.1", "sport": 5000, "dport": 4000, "payload": "str:reply"}
+]}
+EOF
+expect "trace --tcp exact rule"      'd["packets"][0]["users"][0]["winner"]["id"] == 1 and d["packets"][0]["users"][0]["output"]["port"] == "out1"' trace --tcp 10.0.0.1:1000 10.0.0.2:80 --payload hi
+expect "trace file: dynamic rule"    'd["packets"][0]["users"][0]["dynamic_bound"]["id"] == 3 and any(c["source"] == "dynamic" for c in d["packets"][1]["users"][0]["candidates"])' trace "$WORK/trace.json"
+DFCTL_TOKEN=session-user0-token expect "trace: user view" 'len(d["packets"][0]["users"]) == 1 and d["user"] == 0' trace --tcp 10.0.0.1:1000 10.0.0.2:80 --user user0
+DFCTL_TOKEN=session-user0-token expect_fail "trace: admin endpoint 403" 1 "403" trace --tcp 10.0.0.1:1000 10.0.0.2:80
+expect_fail "trace: bad endpoint"    2 "endpoint" trace --tcp 10.0.0.1 10.0.0.2:80
+expect_fail "trace: bad packet"      1 "unknown field" trace - <<< '{"bogus": 1}'
+
+echo "== flow queries (net_null frames are not IP: no flows)"
+expect "flow not found"              'd["flows"] == [] and d["workers"] >= 1' flow 10.0.0.1 10.0.0.2 1000 80 tcp
+expect "flows --top"                 'd["flows"] == [] and "scanned" in d' flows --top 5
+expect_fail "flow bad proto"         1 "proto" flow 10.0.0.1 10.0.0.2 1000 80 icmp
+expect_fail "flow bad port"          2 "sport" flow 10.0.0.1 10.0.0.2 70000 80 tcp
+expect_fail "flows bad top"          2 "top" flows --top 101
+stop_dfwd
+
+echo "== restart: netflow settings kept (system journal overrides the config file)"
+start_dfwd 3
+expect "netflow restored"            'd["enabled"] and d["version"] == 10 and d["template_interval"] == 20 and d["source"] == "runtime" and d["running"]' netflow
+expect "netflow disable"             'd["netflow"]["running"] is False' netflow set enabled=false
+if grep -q "netflow settings changed at runtime override" "$WORK/dfwd.3.log"; then ok "override logged"; else bad "override logged"; fi
 stop_dfwd
 
 echo "== $PASS passed, $FAIL failed (work dir $WORK)"

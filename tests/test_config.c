@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "common/df_json.h"
 #include "ctrl/df_app.h"
 #include "rule/df_kw.h"
 #include "test_main.h"
@@ -580,6 +581,46 @@ static void test_parse_lcores(void)
     CHECK_EQ(df_parse_lcores("", NULL, 0), 0);
 }
 
+/* netflow 段解析单独调用（PUT /api/v1/system/netflow 用）：在当前值上合并，没给的字段不变 */
+static void test_netflow_section(void)
+{
+    struct df_config *c = cfg_new();
+    struct df_err e;
+    struct df_jdoc *d;
+    char err[128], *j;
+
+#define NF(q) (j = jq(q), d = df_json_parse(j, strlen(j), err, sizeof(err)), free(j), memset(&e, 0, sizeof(e)), \
+               d ? df_config_parse_netflow(df_json_root(d), c, &e) : -9)
+    df_config_defaults(c);
+    CHECK_EQ(NF("{'collectors':['10.0.0.1:2055'],'enabled':true}"), 0);
+    df_json_free(d);
+    CHECK(c->nf_enabled == 1 && c->nf.ncollectors == 1 && c->nf.version == 9 && c->nf_active_timeout == 60);
+    CHECK_STR(c->nf.collectors[0], "10.0.0.1:2055");
+    CHECK_EQ(NF("{'version':'ipfix','active_timeout':5}"), 0);
+    df_json_free(d);
+    CHECK(c->nf_enabled == 1 && c->nf.version == 10 && c->nf_active_timeout == 5 && c->nf.ncollectors == 1);
+    CHECK_EQ(NF("{'collectors':[]}"), -1);                       /* 开着的时候不能没有采集器 */
+    df_json_free(d);
+    CHECK(strstr(e.msg, "at least one collector") != NULL);
+    c->nf.ncollectors = 1;
+    CHECK_EQ(NF("{'enabled':false,'collectors':[]}"), 0);
+    df_json_free(d);
+    CHECK(c->nf_enabled == 0 && c->nf.ncollectors == 0);
+    CHECK_EQ(NF("{'source_id':-1}"), -1);
+    df_json_free(d);
+    CHECK(strstr(e.msg, "netflow.source_id") != NULL);
+    CHECK_EQ(NF("{'enabled':1}"), -1);
+    df_json_free(d);
+    CHECK(strstr(e.msg, "netflow.enabled") != NULL);
+    CHECK_EQ(NF("[]"), -1);
+    df_json_free(d);
+    CHECK_EQ(NF("{'version':5,'version':9}"), -1);
+    df_json_free(d);
+    CHECK(strstr(e.msg, "duplicate field 'netflow.version'") != NULL);
+#undef NF
+    free(c);
+}
+
 int main(void)
 {
     static const struct t_case tc[] = {
@@ -595,6 +636,7 @@ int main(void)
         {"netflow", test_netflow},
         {"unchanged_on_error", test_unchanged_on_error},
         {"parse_lcores", test_parse_lcores},
+        {"netflow_section", test_netflow_section},
     };
     return t_run(tc, DF_ARRAY_SIZE(tc));
 }

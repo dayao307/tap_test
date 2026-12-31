@@ -681,7 +681,8 @@ static int parse_limits(const struct df_jval *o, struct df_config *c, struct df_
     return 0;
 }
 
-static int parse_netflow(const struct df_jval *o, struct df_config *c, struct df_err *e)
+/* netflow 段：配置文件和 PUT /api/v1/system/netflow 共用。在 c 的当前值上修改，失败时 c 可能被改了一部分 */
+int df_config_parse_netflow(const struct df_jval *o, struct df_config *c, struct df_err *e)
 {
     static const char *const keys[] = {"enabled", "version", "collectors", "active_timeout",
                                        "source_id", "template_interval", NULL};
@@ -930,7 +931,7 @@ static int parse_root(const struct df_jval *r, struct df_config *c, struct df_er
     }
     if ((v = df_json_get(r, "limits")) != NULL && parse_limits(v, c, e) < 0)
         return -1;
-    if ((v = df_json_get(r, "netflow")) != NULL && parse_netflow(v, c, e) < 0)
+    if ((v = df_json_get(r, "netflow")) != NULL && df_config_parse_netflow(v, c, e) < 0)
         return -1;
     if ((v = df_json_get(r, "mgmt")) != NULL && parse_mgmt(v, c, e) < 0)
         return -1;

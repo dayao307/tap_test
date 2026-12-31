@@ -1,0 +1,10 @@
+# CPack RPM postun 脚本（由 CMake 从 packaging/rpm/cpack-postun.sh.in 生成；内容直接嵌进 spec，不要写百分号）。
+# $1：0 卸载，1 升级。与 systemd 宏 systemd_postun 相同，只 daemon-reload，升级后不自动重启。
+# 卸载保留 @DF_CONFDIR@/tokens.env 和 @DF_STATEDIR@（不属于软件包）；改过的 dfwd.json 被 rpm 另存为 dfwd.json.rpmsave。
+if [ -d /run/systemd/system ] && command -v systemctl > /dev/null 2>&1; then
+    systemctl daemon-reload > /dev/null 2>&1 || :
+    if [ "$1" -ge 1 ] && systemctl is-active --quiet dfwd.service; then
+        echo "dfwd: dfwd.service is still running the previous version; restart it with 'systemctl restart dfwd' when convenient" >&2
+    fi
+fi
+exit 0

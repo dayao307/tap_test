@@ -13,7 +13,8 @@
  *    分别给出取 mbuf、memcpy、worker 处理（含 tick 和发送释放）的每包周期。
  *
  * 可选：--stages 规则逐类叠加测增量开销；--scaling 用 1..N 个 lcore 测扩展比；
- *       --micro 热缓存下各引擎函数的微基准。
+ *       --micro 热缓存下各引擎函数的微基准；
+ *       --acl-chunk 设置带掩码规则 ACL 的分块大小，--prio-test 测优先级调整生效耗时。
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -107,6 +108,10 @@ struct gcfg {
     uint64_t seed;
     uint32_t n[C_N];               /* 每用户每类规则数 */
     uint32_t idbase[C_N];
+    uint32_t acl_chunk;            /* --acl-chunk：N4/N6 每块规则数，0 = 自动 */
+    unsigned acl_threads;          /* --acl-threads：编译线程数上限，0 = 自动 */
+    uint64_t acl_split_ns;         /* --acl-split-ms：单块编译时间上限，0 = 默认，UINT64_MAX = 不拆分 */
+    uint32_t prio_test, prio_batch;   /* --prio-test N：逐条调整 N 次；--prio-batch B：再批量调整 B 条 */
     double   kw_w[K_N];            /* 长度类别权重 */
     uint64_t hz;
 };
@@ -568,6 +573,7 @@ static struct df_store *ST;
 struct load_res {
     int      done;
     uint64_t rules, dups, load_us, commit_us;
+    uint64_t user_commit_us[DF_MAX_USER];
     double   rss_mb, hwm_mb, heap_mb;
 };
 static struct load_res LOADS[C_N];
@@ -617,7 +623,7 @@ static int setup_store(void)
     sc.nusers = G.users;
     sc.lim.exact4 = G.n[C_EX4];
     sc.lim.exact6 = G.n[C_EX6];
-    sc.lim.mask = G.n[C_MASK];
+    sc.lim.mask = G.n[C_MASK] + (G.prio_test ? 1001 : 0);   /* --prio-test 还要测增量提交 */
     sc.lim.kw = G.n[C_KW];
     sc.lim.host = G.n[C_HOST];
     sc.lim.url = G.n[C_URL];
@@ -625,12 +631,217 @@ static int setup_store(void)
     sc.lim.combo = G.n[C_COMBO];
     sc.nworkers = G.nlc;
     sc.kw_engine = G.engine;
+    sc.acl_chunk = G.acl_chunk;
     sc.socket = 0;
+    df_acl_tune(G.acl_threads, G.acl_split_ns);
     ST = df_store_create(&SH, &sc, &e);
     if (ST == NULL) {
         fprintf(stderr, "dfbench: store: %s\n", e.msg);
         return -1;
     }
+    return 0;
+}
+
+/* ---------------- 带掩码规则 ACL：分块与优先级调整 ---------------- */
+
+static const char *const ACL_KIND[DF_ACL_NK] = {"N4", "N6", "W4", "W6", "L2"};
+
+struct acl_layout {
+    int      done;
+    uint32_t chunks[DF_ACL_NK], rules[DF_ACL_NK];
+    double   max_build_ms[DF_ACL_NK];
+    struct df_acl_stats st;            /* 提交时的那次编译 */
+};
+static struct acl_layout AL;
+
+struct prio_res {
+    int      done;
+    uint32_t n, batch;
+    double   med_ms, p90_ms, max_ms, min_ms, avg_ms;
+    double   avg_chunks;               /* 每次单条调整重编译的块数 */
+    unsigned threads;
+    double   batch_ms;
+    uint32_t batch_chunks, batch_threads;
+    double   batch_cpu_ms;
+    double   inc_add_ms[2], inc_del_ms[2];   /* 增量提交 1 条 / 1000 条 */
+    uint32_t inc_add_chunks[2], inc_del_chunks[2];
+};
+static struct prio_res PR;
+
+static void acl_layout_print(const char *when)
+{
+    const struct df_rt *rt = SH.rt;
+
+    df_acl_get_stats(&AL.st);
+    fprintf(OUT, "  mask ACL after %s (user 0): chunk %u%s, split %s:", when,
+            G.acl_chunk ? G.acl_chunk : DF_ACL_CHUNK_AUTO, G.acl_chunk ? "" : " (auto)",
+            G.acl_split_ns == UINT64_MAX ? "off" : "on");
+    for (unsigned k = 0; k < DF_ACL_NK; k++) {
+        const struct df_acl_set *set = rt ? rt->acl[0][k] : NULL;
+        double mx = 0;
+        for (uint32_t i = 0; set && i < set->n; i++) {
+            uint32_t nr;
+            uint64_t ns;
+            df_acl_chunk_info(set, i, &nr, &ns);
+            mx = ns / 1e6 > mx ? ns / 1e6 : mx;
+        }
+        if (set && getenv("DFBENCH_ACL_CHUNKS")) {
+            fprintf(OUT, "    %s chunks (rules/build ms):", ACL_KIND[k]);
+            for (uint32_t i = 0; i < set->n; i++) {
+                uint32_t nr;
+                uint64_t ns;
+                df_acl_chunk_info(set, i, &nr, &ns);
+                fprintf(OUT, " %u/%.0f", nr, ns / 1e6);
+            }
+            fprintf(OUT, "\n");
+        }
+        AL.chunks[k] = set ? set->n : 0;
+        AL.rules[k] = set ? set->nrules : 0;
+        AL.max_build_ms[k] = mx;
+        if (set)
+            fprintf(OUT, " %s %u rules/%u chunks (max %.0f ms)", ACL_KIND[k], set->nrules, set->n, mx);
+    }
+    fprintf(OUT, "\n  last ACL build: %u chunk builds, %u splits, %u threads, wall %.0f ms, cpu %.0f ms "
+            "(max chunk %.0f ms); live contexts %u\n", AL.st.jobs, AL.st.splits, AL.st.threads,
+            AL.st.wall_ns / 1e6, AL.st.cpu_ns_sum / 1e6, AL.st.cpu_ns_max / 1e6, AL.st.live_ctx);
+    AL.done = 1;
+    fflush(OUT);
+}
+
+static int cmp_dbl_v(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* 用户 0：随机挑 N 条带掩码规则逐条改优先级（每次计时），再一次批量改 B 条 */
+static int prio_test(void)
+{
+    struct df_err e = {{0}};
+    uint32_t n = G.prio_test, nb = G.prio_batch ? G.prio_batch : G.prio_test, nm = G.n[C_MASK];
+    struct rng r = {mix64(G.seed ^ 0x9e1f00dull)};
+    double *t = malloc(sizeof(double) * n), sum = 0;
+    uint32_t *ids = malloc(sizeof(uint32_t) * nb), *ps = malloc(sizeof(uint32_t) * nb);
+    uint64_t chunks = 0, runs0, t0;
+    struct df_acl_stats st;
+
+    if (t == NULL || ids == NULL || ps == NULL) {
+        fprintf(stderr, "dfbench: out of memory\n");
+        return -1;
+    }
+    fprintf(OUT, "\n-- priority adjustment (user 0, %u mask rules): %u single + 1 batch of %u --\n", nm, n, nb);
+    fflush(OUT);
+    df_acl_get_stats(&st);
+    runs0 = st.runs;
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t id = G.idbase[C_MASK] + rndn(&r, nm), np = rndn(&r, 1000000);
+        t0 = now_us();
+        if (df_store_prio(ST, 0, id, np, &e) < 0) {
+            fprintf(stderr, "dfbench: prio %u: %s\n", id, e.msg);
+            return -1;
+        }
+        t[k] = (double)(now_us() - t0) / 1000.0;
+        sum += t[k];
+        df_acl_get_stats(&st);
+        if (st.runs != runs0) {
+            chunks += st.jobs;
+            runs0 = st.runs;
+            PR.threads = st.threads > PR.threads ? st.threads : PR.threads;
+        }
+    }
+    qsort(t, n, sizeof(double), cmp_dbl_v);
+    PR.n = n;
+    PR.min_ms = n ? t[0] : 0;
+    PR.med_ms = n ? (n % 2 ? t[n / 2] : (t[n / 2 - 1] + t[n / 2]) / 2) : 0;
+    PR.p90_ms = n ? t[(n * 9) / 10 < n ? (n * 9) / 10 : n - 1] : 0;
+    PR.max_ms = n ? t[n - 1] : 0;
+    PR.avg_ms = n ? sum / n : 0;
+    PR.avg_chunks = n ? (double)chunks / n : 0;
+    for (uint32_t k = 0; k < nb; k++) {
+        ids[k] = G.idbase[C_MASK] + rndn(&r, nm);
+        ps[k] = rndn(&r, 1000000);
+    }
+    t0 = now_us();
+    if (nb && df_store_prio_batch(ST, 0, ids, ps, nb, &e) < 0) {
+        fprintf(stderr, "dfbench: prio batch: %s\n", e.msg);
+        return -1;
+    }
+    PR.batch = nb;
+    PR.batch_ms = (double)(now_us() - t0) / 1000.0;
+    df_acl_get_stats(&st);
+    PR.batch_chunks = st.jobs;
+    PR.batch_threads = st.threads;
+    PR.batch_cpu_ms = st.cpu_ns_sum / 1e6;
+    PR.done = 1;
+    fprintf(OUT, "  single: median %.1f ms, p90 %.1f ms, max %.1f ms, min %.1f ms, mean %.1f ms "
+            "(%.2f chunks rebuilt on average, up to %u threads)\n", PR.med_ms, PR.p90_ms, PR.max_ms, PR.min_ms,
+            PR.avg_ms, PR.avg_chunks, PR.threads);
+    fprintf(OUT, "  batch of %u: %.1f ms (%u chunks rebuilt, %u threads, cpu %.0f ms)\n", nb, PR.batch_ms,
+            PR.batch_chunks, PR.batch_threads, PR.batch_cpu_ms);
+    fflush(OUT);
+    free(t);
+    free(ids);
+    free(ps);
+    check_rss("prio-test");
+    return 0;
+}
+
+/*
+ * 增量提交（--prio-test 时，在打流测量之后做，不改变测量时的分块）：用户 0 新增 1 条 / 1000 条
+ * 带掩码规则并提交，再删掉并提交
+ */
+static int inc_commit_test(void)
+{
+    struct df_err e = {{0}};
+    uint32_t nm = G.n[C_MASK];
+    struct rng r = {mix64(G.seed ^ 0x1c0ffeeull)};
+    struct df_acl_stats st;
+    uint64_t t0;
+
+    fprintf(OUT, "\n-- incremental commit (user 0, %u mask rules) --\n", nm);
+    {
+        static struct df_rule_in rr;
+        static const uint32_t cnt[2] = {1, 1000};
+        uint32_t base = G.idbase[C_N - 1] + G.n[C_N - 1] + 1000;
+        for (unsigned q = 0; q < 2; q++) {
+            for (uint32_t k = 0; k < cnt[q]; k++) {
+                memset(&rr, 0, sizeof(rr));
+                rr.rule_id = base + k;
+                rr.prio = rndn(&r, 1000000);
+                rr.type = DF_RT_MASK;
+                gen_action(C_MASK, 0, k, &rr.act);
+                gen_mask(0, rndn(&r, nm), &rr.u.m);
+                if (df_store_add(ST, 0, &rr, &e) < 0) {
+                    fprintf(stderr, "dfbench: add: %s\n", e.msg);
+                    return -1;
+                }
+            }
+            t0 = now_us();
+            if (df_store_commit(ST, 0, &e) < 0) {
+                fprintf(stderr, "dfbench: commit: %s\n", e.msg);
+                return -1;
+            }
+            PR.inc_add_ms[q] = (double)(now_us() - t0) / 1000.0;
+            df_acl_get_stats(&st);
+            PR.inc_add_chunks[q] = st.jobs;
+            for (uint32_t k = 0; k < cnt[q]; k++)
+                df_store_del(ST, 0, base + k, &e);
+            t0 = now_us();
+            if (df_store_commit(ST, 0, &e) < 0) {
+                fprintf(stderr, "dfbench: commit: %s\n", e.msg);
+                return -1;
+            }
+            PR.inc_del_ms[q] = (double)(now_us() - t0) / 1000.0;
+            df_acl_get_stats(&st);
+            PR.inc_del_chunks[q] = st.jobs;
+            fprintf(OUT, "  add %u rule(s) + commit %.1f ms (%u chunks rebuilt), delete them + commit %.1f ms "
+                    "(%u chunks rebuilt)\n", cnt[q], PR.inc_add_ms[q], PR.inc_add_chunks[q], PR.inc_del_ms[q],
+                    PR.inc_del_chunks[q]);
+        }
+        fflush(OUT);
+    }
+    acl_layout_print("incremental commits");
+    check_rss("inc-commit");
     return 0;
 }
 
@@ -683,11 +894,14 @@ static int load_class(unsigned c)
     }
     lr->load_us = now_us() - t0;
     t0 = now_us();
-    for (unsigned u = 0; u < G.users; u++)
+    for (unsigned u = 0; u < G.users; u++) {
+        uint64_t tu = now_us();
         if (df_store_commit(ST, u, &e) < 0) {
             fprintf(stderr, "dfbench: commit %s (user %u): %s\n", CLS_NAME[c], u, e.msg);
             return -1;
         }
+        lr->user_commit_us[u] = now_us() - tu;
+    }
     lr->commit_us = now_us() - t0;
     mem_read(&rss, &hwm);
     lr->rss_mb = (double)rss / 1024;
@@ -699,6 +913,15 @@ static int load_class(unsigned c)
             CLS_NAME[c], lr->rules, lr->dups, lr->load_us / 1000.0, lr->commit_us / 1000.0, lr->rss_mb,
             lr->hwm_mb, lr->heap_mb);
     fflush(OUT);
+    if (c == C_MASK) {
+        if (G.users > 1) {
+            fprintf(OUT, "  mask commit per user:");
+            for (unsigned u = 0; u < G.users; u++)
+                fprintf(OUT, " %.1f ms", lr->user_commit_us[u] / 1000.0);
+            fprintf(OUT, "\n");
+        }
+        acl_layout_print("commit");
+    }
     check_rss(CLS_NAME[c]);
     return 0;
 }
@@ -2227,6 +2450,39 @@ static void json_out(void)
         df_jw_obj_end(&w);
 #undef JD
     }
+    if (AL.done) {
+        char b[64];
+        df_jw_key(&w, "mask_acl");
+        df_jw_obj(&w);
+        df_jw_kuint(&w, "chunk", G.acl_chunk ? G.acl_chunk : DF_ACL_CHUNK_AUTO);
+        df_jw_kbool(&w, "split", G.acl_split_ns != UINT64_MAX);
+        for (unsigned k = 0; k < DF_ACL_NK; k++) {
+            char kn[32];
+            snprintf(kn, sizeof(kn), "chunks_%s", ACL_KIND[k]);
+            df_jw_kuint(&w, kn, AL.chunks[k]);
+        }
+        df_jw_kuint(&w, "commit_chunk_builds", AL.st.jobs);
+        df_jw_kuint(&w, "commit_threads", AL.st.threads);
+#define JD2(k, v) do { df_jw_key(&w, k); snprintf(b, sizeof(b), "%.3f", (double)(v)); df_jw_raw(&w, b, strlen(b)); } while (0)
+        JD2("commit_cpu_ms", AL.st.cpu_ns_sum / 1e6);
+        if (PR.done) {
+            df_jw_kuint(&w, "prio_single_n", PR.n);
+            JD2("prio_single_median_ms", PR.med_ms);
+            JD2("prio_single_p90_ms", PR.p90_ms);
+            JD2("prio_single_max_ms", PR.max_ms);
+            JD2("prio_single_chunks_avg", PR.avg_chunks);
+            df_jw_kuint(&w, "prio_batch_n", PR.batch);
+            JD2("prio_batch_ms", PR.batch_ms);
+            df_jw_kuint(&w, "prio_batch_chunks", PR.batch_chunks);
+            df_jw_kuint(&w, "prio_batch_threads", PR.batch_threads);
+            JD2("commit_add1_ms", PR.inc_add_ms[0]);
+            JD2("commit_del1_ms", PR.inc_del_ms[0]);
+            JD2("commit_add1000_ms", PR.inc_add_ms[1]);
+            JD2("commit_del1000_ms", PR.inc_del_ms[1]);
+        }
+#undef JD2
+        df_jw_obj_end(&w);
+    }
     df_jw_kstr(&w, "loadavg_start", LOAD0);
     df_jw_kstr(&w, "loadavg_end", LOAD1);
     df_jw_kuint(&w, "final_rss_mb", rss / 1024);
@@ -2264,7 +2520,14 @@ static void usage(void)
           "  --max-rss MB       abort when peak RSS exceeds this (default 12000)\n"
           "  --seed N           generator seed\n"
           "  --kw-max-pkts N    keyword-scan only the first N packets of each flow (0 = all)\n"
-          "  --kw-max-bytes N   keyword-scan at most N bytes per packet (0 = all)\n",
+          "  --kw-max-bytes N   keyword-scan at most N bytes per packet (0 = all)\n"
+          "  --acl-chunk N      mask-rule ACL chunk size for N4/N6 (rules per chunk, 0 = auto)\n"
+          "  --acl-threads N    ACL compile threads (0 = auto: min(4, spare CPUs + 1))\n"
+          "  --acl-split-ms MS  split chunks whose compile takes longer (0 = never; default 300,\n"
+          "                     W4/W6/L2 twice that)\n"
+          "  --prio-test N      after loading: change the priority of N random mask rules of user 0\n"
+          "                     one by one (median/max time), then one batch (see --prio-batch)\n"
+          "  --prio-batch B     batch size for --prio-test (default N)\n",
           stderr);
 }
 
@@ -2373,7 +2636,8 @@ static int parse_skip(const char *s)
 static void parse_args(int argc, char **argv)
 {
     enum { O_USERS = 256, O_SCALE, O_FLOWS, O_PERW, O_PKT, O_SEC, O_REP, O_LC, O_MAIN, O_SCALING, O_STAGES,
-           O_ENGINE, O_HIT, O_MICRO, O_JSON, O_MEM, O_MAXRSS, O_SEED, O_KWB, O_SKIP, O_KWPK, O_KWBY, O_HELP };
+           O_ENGINE, O_HIT, O_MICRO, O_JSON, O_MEM, O_MAXRSS, O_SEED, O_KWB, O_SKIP, O_KWPK, O_KWBY,
+           O_ACLCHUNK, O_ACLTHR, O_ACLSPLIT, O_PRIOTEST, O_PRIOBATCH, O_HELP };
     static const struct option lo[] = {
         {"users", required_argument, NULL, O_USERS}, {"scale", required_argument, NULL, O_SCALE},
         {"flows", required_argument, NULL, O_FLOWS}, {"flows-per-worker", no_argument, NULL, O_PERW},
@@ -2386,6 +2650,9 @@ static void parse_args(int argc, char **argv)
         {"max-rss", required_argument, NULL, O_MAXRSS}, {"seed", required_argument, NULL, O_SEED},
         {"kw-bases", required_argument, NULL, O_KWB}, {"skip-rules", required_argument, NULL, O_SKIP},
         {"kw-max-pkts", required_argument, NULL, O_KWPK}, {"kw-max-bytes", required_argument, NULL, O_KWBY},
+        {"acl-chunk", required_argument, NULL, O_ACLCHUNK}, {"acl-threads", required_argument, NULL, O_ACLTHR},
+        {"acl-split-ms", required_argument, NULL, O_ACLSPLIT}, {"prio-test", required_argument, NULL, O_PRIOTEST},
+        {"prio-batch", required_argument, NULL, O_PRIOBATCH},
         {"help", no_argument, NULL, O_HELP}, {NULL, 0, NULL, 0},
     };
     int o, bad = 0;
@@ -2427,6 +2694,16 @@ static void parse_args(int argc, char **argv)
         case O_KWBY:
             G_kw_max_bytes = (uint32_t)strtoul(optarg, NULL, 10);
             break;
+        case O_ACLCHUNK: G.acl_chunk = (uint32_t)strtoul(optarg, NULL, 10); break;
+        case O_ACLTHR: G.acl_threads = (unsigned)atoi(optarg); bad |= G.acl_threads > 16; break;
+        case O_ACLSPLIT: {
+            double ms = atof(optarg);
+            bad |= ms < 0;
+            G.acl_split_ns = ms == 0 ? UINT64_MAX : (uint64_t)(ms * 1e6);
+            break;
+        }
+        case O_PRIOTEST: G.prio_test = (uint32_t)strtoul(optarg, NULL, 10); break;
+        case O_PRIOBATCH: G.prio_batch = (uint32_t)strtoul(optarg, NULL, 10); break;
         case O_ENGINE:
             if (strcmp(optarg, "auto") == 0) G.engine = DF_KWE_AUTO;
             else if (strcmp(optarg, "builtin") == 0) G.engine = DF_KWE_BUILTIN;
@@ -2625,6 +2902,8 @@ int main(int argc, char **argv)
         for (unsigned c = 0; c < C_N; c++)
             if (load_class(c) < 0)
                 cleanup_exit(1);
+        if (G.prio_test && !(G.skip & (1u << C_MASK)) && prio_test() < 0)
+            cleanup_exit(1);
         if (G.scaling) {
             for (unsigned k = 1; k <= G.nlc; k++) {
                 char lb[64];
@@ -2638,6 +2917,8 @@ int main(int argc, char **argv)
     }
     if (G.micro)
         run_micro();
+    if (G.prio_test && !G.stages && !(G.skip & (1u << C_MASK)) && inc_commit_test() < 0)
+        cleanup_exit(1);
     print_summary();
     {
         uint64_t rss, hwm;

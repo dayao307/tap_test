@@ -12,6 +12,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -105,10 +106,11 @@ void df_http_close(struct df_http_srv *s)
     free(s);
 }
 
+/* 套接字写：MSG_NOSIGNAL，客户端断开时返回 -1 而不是收到 SIGPIPE */
 static int write_all(int fd, const char *b, size_t n)
 {
     while (n) {
-        ssize_t w = write(fd, b, n);
+        ssize_t w = send(fd, b, n, MSG_NOSIGNAL);
         if (w < 0) {
             if (errno == EINTR)
                 continue;
@@ -116,6 +118,35 @@ static int write_all(int fd, const char *b, size_t n)
         }
         b += w;
         n -= (size_t)w;
+    }
+    return 0;
+}
+
+/* 多段一起写（chunk 头 + 数据 + CRLF 在一个 TCP 段里） */
+static int write_iov(int fd, struct iovec *iov, int cnt)
+{
+    while (cnt > 0) {
+        struct msghdr mh;
+        ssize_t w;
+
+        memset(&mh, 0, sizeof(mh));
+        mh.msg_iov = iov;
+        mh.msg_iovlen = (size_t)cnt;
+        w = sendmsg(fd, &mh, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        while (cnt > 0 && (size_t)w >= iov->iov_len) {
+            w -= (ssize_t)iov->iov_len;
+            iov++;
+            cnt--;
+        }
+        if (cnt > 0) {
+            iov->iov_base = (char *)iov->iov_base + w;
+            iov->iov_len -= (size_t)w;
+        }
     }
     return 0;
 }
@@ -135,6 +166,8 @@ static const char *status_text(int st)
     case 411: return "Length Required";
     case 413: return "Payload Too Large";
     case 431: return "Request Header Fields Too Large";
+    case 503: return "Service Unavailable";
+    case 504: return "Gateway Timeout";
     case 507: return "Insufficient Storage";
     default: return st >= 500 ? "Internal Server Error" : "Error";
     }
@@ -149,6 +182,59 @@ static void send_resp(int fd, int status, const char *body, size_t blen)
                      status, status_text(status), blen);
     if (write_all(fd, h, (size_t)n) == 0 && blen)
         write_all(fd, body, blen);
+}
+
+void df_http_jw_reset(struct df_jw *w)
+{
+    w->len = 0;
+    if (w->buf)
+        w->buf[0] = '\0';
+    w->depth = 0;
+    memset(w->need_comma, 0, sizeof(w->need_comma));
+}
+
+static int send_chunk(int fd, int chunked, const char *p, size_t n)
+{
+    char h[24];
+    struct iovec iov[3];
+
+    if (!chunked)
+        return write_all(fd, p, n);
+    iov[0].iov_base = h;
+    iov[0].iov_len = (size_t)snprintf(h, sizeof(h), "%zx\r\n", n);
+    iov[1].iov_base = (void *)(uintptr_t)p;
+    iov[1].iov_len = n;
+    iov[2].iov_base = (void *)(uintptr_t)"\r\n";
+    iov[2].iov_len = 2;
+    return write_iov(fd, iov, 3);
+}
+
+/* 流式响应：见 df_http.h。出错或客户端断开时不发结束块，客户端能看出响应不完整 */
+static void send_stream(int fd, const struct df_http_req *rq, struct df_http_resp *rs)
+{
+    char h[256];
+    int chunked = !rq->http10, rc = 1, ok = 0;
+    int n = snprintf(h, sizeof(h), "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n",
+                     rs->status, status_text(rs->status), chunked ? "Transfer-Encoding: chunked\r\n" : "");
+
+    if (rs->body.oom || write_all(fd, h, (size_t)n) < 0)
+        goto done;
+    for (;;) {
+        if (rs->body.len && send_chunk(fd, chunked, rs->body.buf, rs->body.len) < 0)
+            goto done;
+        df_http_jw_reset(&rs->body);
+        if (rc == 0)
+            break;
+        rc = rs->stream(rs->stream_ctx, &rs->body);
+        if (rc < 0 || rs->body.oom)
+            goto done;
+    }
+    if (chunked && write_all(fd, "0\r\n\r\n", 5) < 0)
+        goto done;
+    ok = 1;
+done:
+    if (rs->stream_done)
+        rs->stream_done(rs->stream_ctx, ok);
 }
 
 static void send_err(int fd, int status, const char *msg)
@@ -195,6 +281,7 @@ int df_http_parse_head(const char *buf, size_t len, struct df_http_req *rq, size
     if (mlen == 0 || mlen >= sizeof(rq->method))
         return 400;
     memcpy(rq->method, buf, mlen);
+    rq->http10 = line_end - sp2 - 1 == 8 && memcmp(sp2 + 1, "HTTP/1.0", 8) == 0;
     tlen = (size_t)(sp2 - sp1 - 1);
     q = memchr(sp1 + 1, '?', tlen);
     if (q) {
@@ -362,10 +449,13 @@ int df_http_poll(struct df_http_srv *s, int timeout_ms, df_http_handler h, void 
     }
     free(head);
 
+    memset(&rs, 0, sizeof(rs));
     rs.status = 200;
     df_jw_init(&rs.body);
     h(ctx, &rq, &rs);
-    if (rs.body.oom)
+    if (rs.stream)
+        send_stream(fd, &rq, &rs);
+    else if (rs.body.oom)
         send_err(fd, 507, "out of memory");
     else
         send_resp(fd, rs.status, rs.body.buf ? rs.body.buf : "", rs.body.len);
