@@ -45,12 +45,15 @@ static uint16_t tx_capture(void *ctx, uint16_t port, struct rte_mbuf **m, uint16
     (void)ctx;
     for (uint16_t i = 0; i < n; i++) {
         if (NCAP < DF_ARRAY_SIZE(CAP)) {
+            uint32_t cl = rte_pktmbuf_pkt_len(m[i]);
             CAP[NCAP].port = port;
-            CAP[NCAP].len = (uint16_t)rte_pktmbuf_pkt_len(m[i]);
+            CAP[NCAP].len = (uint16_t)cl;
+            if (cl > sizeof(CAP[NCAP].d))
+                cl = sizeof(CAP[NCAP].d);   /* 巨帧只保存前面一部分 */
             {
-                const void *src = rte_pktmbuf_read(m[i], 0, CAP[NCAP].len, CAP[NCAP].d);
+                const void *src = rte_pktmbuf_read(m[i], 0, cl, CAP[NCAP].d);
                 if (src != CAP[NCAP].d)
-                    memcpy(CAP[NCAP].d, src, CAP[NCAP].len);
+                    memcpy(CAP[NCAP].d, src, cl);
             }
             NCAP++;
         }
@@ -583,6 +586,51 @@ static void test_default_and_l2(void)
     CHECK_EQ(df_store_set_default(ST, 1, &a, &e), 0);
 }
 
+/*
+ * 回归（审查 F-01）：单个巨帧的 TCP 载荷超过 TLS/HTTP 拼接缓存（4096 字节），
+ * 且看起来像不完整的 HTTP 请求。不能把载荷拷进拼接缓存（原来会堆越界写），应直接放弃拼接。
+ */
+static void test_jumbo_reassembly(void)
+{
+    static struct rte_mempool *big;
+    const struct df_wstats *ws = df_worker_stats(W);
+    uint64_t used0 = ws->reasm_used, fail0 = ws->reasm_fail;
+    static const uint32_t sizes[] = {4095, 4096, 4097, 9000, 16000};
+
+    if (big == NULL)
+        big = rte_pktmbuf_pool_create("tpipe_big", 63, 0, (uint16_t)df_mbuf_priv_size(), 16384 + 256,
+                                      SOCKET_ID_ANY);
+    CHECK(big != NULL);
+    if (big == NULL)
+        return;
+    for (unsigned k = 0; k < DF_ARRAY_SIZE(sizes); k++) {
+        uint32_t plen = sizes[k], hl = 14 + 20 + 20;
+        struct rte_mbuf *m = rte_pktmbuf_alloc(big);
+        uint8_t *d;
+        struct pb p;
+
+        CHECK(m != NULL);
+        if (m == NULL)
+            return;
+        ((struct df_mbuf_priv *)rte_mbuf_to_priv(m))->magic = 0;
+        tcp_pkt(&p, IP4(10, 12, 0, (uint8_t)(1 + k)), IP4(10, 12, 0, 99), (uint16_t)(5000 + k), 8000, 0x18, 1,
+                NULL, 0);
+        d = (uint8_t *)rte_pktmbuf_append(m, (uint16_t)(hl + plen));
+        CHECK(d != NULL);
+        if (d == NULL)
+            return;
+        memcpy(d, p.b, hl);
+        memcpy(d + hl, "GET /", 5);                   /* 请求行没有结束：HTTP 解析返回"需要更多数据" */
+        memset(d + hl + 5, 'A', plen - 5);
+        wr16(d + 14 + 2, (uint16_t)(20 + 20 + plen)); /* IPv4 总长度 */
+        df_worker_set_time(W, NOW);
+        df_worker_process(W, &m, 1, 0);
+    }
+    /* 4095 字节的放得下，可以开始拼接；4096 及以上的一律放弃 */
+    CHECK_EQ(ws->reasm_used - used0, 1);
+    CHECK_EQ(ws->reasm_fail - fail0, 4);
+}
+
 static void test_isolation(void)
 {
     struct pb p;
@@ -643,6 +691,7 @@ int main(int argc, char **argv)
         {"session_dmac_group", test_session_dmac_and_group},
         {"filters", test_filters},
         {"default_and_l2", test_default_and_l2},
+        {"jumbo_reassembly", test_jumbo_reassembly},
         {"isolation", test_isolation},
         {"stats_all_hits", test_stats_all_hits},
         {"stats", test_stats},

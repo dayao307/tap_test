@@ -2754,6 +2754,40 @@ static void test_trace(void)
 }
 
 /* 新端点的鉴权矩阵：没有/错误 token 401；管理员都能访问；用户 token 只能访问自己的用户端点 */
+/* 审查 F-06 / F-07：普通用户的 /status 不含整机信息；不存在的用户和无权访问的用户返回同样的 403 */
+static void test_user_visibility(void)
+{
+    struct rsp r, r2;
+
+    env_restart("");
+    CHECK_EQ(req(&r, "GET", "/api/v1/status", T0, NULL), 200);
+    CHECK(r.root && df_json_get(r.root, "version") != NULL);
+    CHECK(r.root && df_json_get(r.root, "totals") == NULL);
+    CHECK(r.root && df_json_get(r.root, "ports") == NULL);
+    CHECK(r.root && df_json_get(r.root, "flows") == NULL);
+    CHECK(r.root && df_json_get(r.root, "netflow") == NULL);
+    {
+        const struct df_jval *us = r.root ? df_json_get(r.root, "users") : NULL;
+        CHECK(us && us->type == DF_JARR && us->n == 1);
+    }
+    rfree(&r);
+    CHECK_EQ(req(&r, "GET", "/api/v1/status", ADM, NULL), 200);
+    CHECK(r.root && df_json_get(r.root, "totals") != NULL);
+    rfree(&r);
+
+    CHECK_EQ(req(&r, "GET", "/api/v1/users/nobody", T0, NULL), 403);
+    CHECK_EQ(req(&r2, "GET", "/api/v1/users/1", T0, NULL), 403);
+    {
+        const char *e1 = r.root ? df_json_str(r.root, "error", "") : "";
+        const char *e2 = r2.root ? df_json_str(r2.root, "error", "") : "";
+        /* 两种情况只有回显的用户名不同 */
+        CHECK(strstr(e1, "token is not allowed to access user") != NULL);
+        CHECK(strstr(e2, "token is not allowed to access user") != NULL);
+    }
+    rfree(&r);
+    rfree(&r2);
+}
+
 static void test_auth_matrix(void)
 {
     static const struct {
@@ -2908,6 +2942,7 @@ int main(int argc, char **argv)
         {"flows", test_flows},
         {"trace", test_trace},
         {"auth_matrix", test_auth_matrix},
+        {"user_visibility", test_user_visibility},
         {"no_persist", test_no_persist},
         {"poll_socket", test_poll_socket},
     };

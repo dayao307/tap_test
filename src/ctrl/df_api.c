@@ -1285,6 +1285,20 @@ static void h_status(struct api_req *q)
     unsigned nports = DF_MIN(a->sh.nports, DF_MAX_PORTS), nw = api_nworkers(a), nwk = 0;
     uint64_t sum[NWS], txp[DF_MAX_PORTS], flows = 0, cap = 0, rec, pkts, errs;
 
+    if (q->who != WHO_ADMIN) {
+        /* 普通用户只看到版本、运行时间和自己的用户信息；端口、流量、流表等整机信息只给管理员 */
+        df_jw_obj(w);
+        df_jw_kstr(w, "version", DF_VERSION);
+        df_jw_kuint(w, "uptime_s", uptime_ms(a) / 1000);
+        df_jw_key(w, "users");
+        df_jw_arr(w);
+        if (q->who >= 0 && (unsigned)q->who < api_nusers(a))
+            w_user_brief(w, a, (unsigned)q->who, 1);
+        df_jw_arr_end(w);
+        df_jw_kbool(w, "persistent", a->cfg.data_dir[0] != '\0');
+        df_jw_obj_end(w);
+        return;
+    }
     memset(sum, 0, sizeof(sum));
     memset(txp, 0, sizeof(txp));
     for (unsigned i = 0; i < nw; i++) {
@@ -3568,10 +3582,11 @@ static void route(struct api_req *q)
             goto not_found;
         u = df_app_user(q->a, s[1]);
         if (u < 0) {
+            /* 普通用户看到的文案与"用户存在但无权访问"完全相同，不能借此探测有哪些用户 */
             if (q->who == WHO_ADMIN)
                 reply_err(q->rs, 404, "no such user '%s'", printable(s[1], pb, sizeof(pb)));
             else
-                reply_err(q->rs, 403, "access to user '%s' denied", printable(s[1], pb, sizeof(pb)));
+                reply_err(q->rs, 403, "token is not allowed to access user '%s'", printable(s[1], pb, sizeof(pb)));
             return;
         }
         if (q->who != WHO_ADMIN && q->who != u) {

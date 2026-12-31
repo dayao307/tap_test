@@ -842,7 +842,11 @@ static void info_inspect(struct df_worker *w, const struct df_rt *rt, struct pct
     if (r == DF_PX_MORE && tcp && f->info_pkts < w->sh->info_max_pkts) {
         if (f->reasm == NULL) {
             struct df_reasm *ra = w->reasm_free;
-            if (ra == NULL) {
+            /*
+             * 单个报文的载荷已经超过拼接缓存（巨帧）时拼接也帮不上忙，直接放弃；
+             * 绝不能把超过 REASM_MAX 的载荷拷进缓存。
+             */
+            if (ra == NULL || plen >= REASM_MAX) {
                 w->st.reasm_fail++;
                 f->info_state = DF_INFO_DONE;
                 return;
@@ -1036,7 +1040,8 @@ static void flow_stage(struct df_worker *w, struct pctx *P, uint16_t n)
  * 头部规则（精确五元组 + N4/N6 ACL）：结果按流按方向缓存。
  * 精确规则和 ACL 各有一个版本号（xgen / gen）：增删精确规则只让精确结果重查，ACL 结果不受影响。
  */
-static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pctx *P, uint16_t n)
+static void static_stage(struct df_worker *w, const struct df_rt *rt, const uint32_t *agen,
+                         struct pctx *P, uint16_t n)
 {
     struct df_shared *sh = w->sh;
     const struct df_key5 *keys[BURST_MAX];
@@ -1048,7 +1053,7 @@ static void static_stage(struct df_worker *w, const struct df_rt *rt, struct pct
 
     /* 先取版本号再查表：查表期间规则有变化时，缓存的版本号是旧的，下个报文会重新计算 */
     for (unsigned u = 0; u < sh->nusers; u++) {
-        gen[u] = __atomic_load_n(&sh->u[u].gen, __ATOMIC_ACQUIRE);
+        gen[u] = agen[u];   /* 在取 rt 之前读的，见 df_worker_process */
         xgen[u] = __atomic_load_n(&sh->u[u].xgen, __ATOMIC_ACQUIRE);
     }
     for (uint16_t i = 0; i < n; i++) {
@@ -1336,7 +1341,16 @@ static void output_stage(struct df_worker *w, struct pctx *p, int inner, uint16_
 void df_worker_process(struct df_worker *w, struct rte_mbuf **pkts, uint16_t n, uint16_t in_port)
 {
     struct df_shared *sh = w->sh;
-    const struct df_rt *rt = __atomic_load_n(&sh->rt, __ATOMIC_ACQUIRE);
+    uint32_t agen[DF_MAX_USER];
+    const struct df_rt *rt;
+
+    /*
+     * 先读 ACL 版本号再读规则库指针：控制面先发布新规则库、后递增版本号，
+     * 读到新版本号就一定能读到新规则库，不会把旧规则库查到的结果配上新版本号缓存到流上。
+     */
+    for (unsigned u = 0; u < DF_MAX_USER; u++)
+        agen[u] = __atomic_load_n(&sh->u[u].gen, __ATOMIC_ACQUIRE);
+    rt = __atomic_load_n(&sh->rt, __ATOMIC_ACQUIRE);
     int inner = sh->match_inner;
     struct pctx P[BURST_MAX];
 
@@ -1416,7 +1430,7 @@ void df_worker_process(struct df_worker *w, struct rte_mbuf **pkts, uint16_t n, 
     /* 2. 流表 */
     flow_stage(w, P, n);
     /* 3. 头部规则（可缓存） */
-    static_stage(w, rt, P, n);
+    static_stage(w, rt, agen, P, n);
     /* 4. 每包 ACL */
     wide_stage(w, rt, P, n);
 
